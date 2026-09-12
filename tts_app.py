@@ -25,8 +25,9 @@ import subprocess
 import glob
 import select
 import struct
+import base64
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk
 from tkinter.scrolledtext import ScrolledText
 
 # Path configurations
@@ -82,7 +83,7 @@ def save_config(cfg):
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2)
     except Exception as e:
-        print(f"Error saving config: {e}")
+        print(f"Error saving config: {e}", flush=True)
 
 
 def load_history():
@@ -100,15 +101,28 @@ def save_history(history, limit=50):
         with open(HISTORY_FILE, "w", encoding="utf-8") as f:
             json.dump(history[:limit], f, indent=2)
     except Exception as e:
-        print(f"Error saving history: {e}")
+        print(f"Error saving history: {e}", flush=True)
 
 
 def get_clipboard_text():
-    """Retrieve copied text using wl-paste (Wayland) or xclip/xsel (X11)."""
+    """Retrieve copied text using wl-paste (Wayland) or xclip (X11)."""
     # 1. Wayland wl-paste
     try:
         res = subprocess.run(
             ["wl-paste", "--no-newline"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=1.5,
+            text=True
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception:
+        pass
+
+    try:
+        res = subprocess.run(
+            ["wl-paste", "-t", "text/plain"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=1.5,
@@ -169,21 +183,21 @@ class TTSPlayer:
         with self.lock:
             if self.current_process:
                 try:
-                    # Resume if paused so SIGTERM works cleanly
                     if self.state == self.STATE_PAUSED:
                         os.kill(self.current_process.pid, signal.SIGCONT)
                     self.current_process.terminate()
-                    self.current_process.wait(timeout=0.3)
+                    self.current_process.wait(timeout=0.4)
                 except Exception:
                     try:
                         self.current_process.kill()
                     except Exception:
                         pass
                 self.current_process = None
+        print("[TTS] Playback stopped.", flush=True)
         self.set_state(self.STATE_IDLE)
 
     def toggle_pause(self):
-        """Toggle pause/resume of the active audio playback."""
+        """Toggle pause/resume of active audio playback."""
         with self.lock:
             if not self.current_process or self.state not in (self.STATE_PLAYING, self.STATE_PAUSED):
                 return
@@ -191,14 +205,16 @@ class TTSPlayer:
                 try:
                     os.kill(self.current_process.pid, signal.SIGSTOP)
                     self.state = self.STATE_PAUSED
+                    print("[TTS] Playback paused.", flush=True)
                 except Exception as e:
-                    print(f"Pause error: {e}")
+                    print(f"Pause error: {e}", flush=True)
             elif self.state == self.STATE_PAUSED:
                 try:
                     os.kill(self.current_process.pid, signal.SIGCONT)
                     self.state = self.STATE_PLAYING
+                    print("[TTS] Playback resumed.", flush=True)
                 except Exception as e:
-                    print(f"Resume error: {e}")
+                    print(f"Resume error: {e}", flush=True)
 
         if self.on_state_change:
             self.on_state_change(self.state, self.current_text)
@@ -209,22 +225,25 @@ class TTSPlayer:
         if not text:
             return
 
-        # Stop existing playback if any
         self.stop()
         self._cancel_flag = False
         self.current_text = text
 
         def worker():
+            words_count = len(text.split())
+            print(f"[TTS] Synthesizing {words_count} words using {voice} (rate: {rate_percent:+d}%, pitch: {pitch_hz:+d}Hz)...", flush=True)
             self.set_state(self.STATE_SYNTHESIZING, text)
             out_file = os.path.join(CACHE_DIR, f"speech_{int(time.time()*1000)}.mp3")
 
             rate_str = f"{rate_percent:+d}%" if rate_percent != 0 else "+0%"
             pitch_str = f"{pitch_hz:+d}Hz" if pitch_hz != 0 else "+0Hz"
 
+            t0 = time.time()
             success = False
-            # 1. Primary Engine: edge-tts (Neural AI quality)
+            # 1. Primary Engine: edge-tts (Neural studio quality)
             try:
                 import edge_tts
+
                 async def _synth():
                     comm = edge_tts.Communicate(text, voice, rate=rate_str, pitch=pitch_str)
                     await comm.save(out_file)
@@ -232,8 +251,10 @@ class TTSPlayer:
                 asyncio.run(_synth())
                 if os.path.exists(out_file) and os.path.getsize(out_file) > 100:
                     success = True
+                    synth_time = time.time() - t0
+                    print(f"[TTS] Neural synthesis complete in {synth_time:.2f}s ({os.path.getsize(out_file)/1024:.1f} KB)", flush=True)
             except Exception as e:
-                print(f"edge-tts synthesis error: {e}")
+                print(f"[TTS] edge-tts error: {e}", flush=True)
 
             if self._cancel_flag:
                 try:
@@ -244,23 +265,24 @@ class TTSPlayer:
                 self.set_state(self.STATE_IDLE)
                 return
 
-            # 2. Offline fallback: espeak-ng if edge-tts failed or offline
+            # 2. Offline fallback: espeak-ng if edge-tts failed
             if not success:
-                print("Falling back to local offline TTS engine (espeak-ng)...")
+                print("[TTS] Falling back to offline engine (espeak-ng)...", flush=True)
                 wav_file = os.path.join(CACHE_DIR, f"speech_{int(time.time()*1000)}.wav")
                 try:
                     subprocess.run(["espeak-ng", "-w", wav_file, text], timeout=15, check=True)
                     out_file = wav_file
                     success = True
                 except Exception as e2:
-                    print(f"espeak-ng fallback failed: {e2}")
+                    print(f"[TTS] espeak-ng fallback failed: {e2}", flush=True)
 
             if not success or self._cancel_flag:
                 self.set_state(self.STATE_IDLE)
                 return
 
-            # 3. Play audio via mpv (or pw-play)
+            # 3. Play audio via mpv
             self.set_state(self.STATE_PLAYING, text)
+            print(f"[TTS] Starting audio playback...", flush=True)
             try:
                 proc = subprocess.Popen(
                     ["mpv", "--no-video", "--really-quiet", out_file],
@@ -271,8 +293,9 @@ class TTSPlayer:
                     self.current_process = proc
 
                 proc.wait()
+                print("[TTS] Playback finished.", flush=True)
             except Exception as e:
-                print(f"Playback error: {e}")
+                print(f"[TTS] Playback error: {e}", flush=True)
             finally:
                 with self.lock:
                     self.current_process = None
@@ -286,107 +309,70 @@ class TTSPlayer:
         threading.Thread(target=worker, daemon=True).start()
 
 
-class TTSTraySNI:
-    """
-    Freedesktop / KDE Plasma 6 StatusNotifierItem for the system tray (bottom panel).
-    Provides instant click-to-read, status feedback, and quick access.
-    """
-    def __init__(self, app):
+# Top-level DBus class for StatusNotifierItem (KDE Plasma 6 system tray)
+import dbus
+import dbus.service
+import dbus.mainloop.glib
+
+
+class TTSSystemTraySNI(dbus.service.Object):
+    def __init__(self, bus, app):
         self.app = app
-        self.sni_object = None
+        self.bus = bus
+        super().__init__(bus, "/StatusNotifierItem")
 
-    def start(self):
-        def tray_thread():
-            try:
-                import dbus
-                import dbus.service
-                import dbus.mainloop.glib
-                from gi.repository import GLib
+    @dbus.service.method("org.kde.StatusNotifierItem", in_signature="ii", out_signature="")
+    def Activate(self, x, y):
+        self.app.root.after(0, self.app.on_tray_click)
 
-                dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
-                bus = dbus.SessionBus()
-                service_name = f"org.kde.StatusNotifierItem-{os.getpid()}-tts"
-                dbus.service.BusName(service_name, bus)
+    @dbus.service.method("org.kde.StatusNotifierItem", in_signature="ii", out_signature="")
+    def SecondaryActivate(self, x, y):
+        self.app.root.after(0, self.app.show_window)
 
-                class SNI(dbus.service.Object):
-                    def __init__(sni_self):
-                        super().__init__(bus, "/StatusNotifierItem")
+    @dbus.service.method("org.kde.StatusNotifierItem", in_signature="ii", out_signature="")
+    def ContextMenu(self, x, y):
+        self.app.root.after(0, self.app.show_window)
 
-                    @dbus.service.method("org.kde.StatusNotifierItem", in_signature="ii", out_signature="")
-                    def Activate(sni_self, x, y):
-                        # Left click: toggle speak / stop
-                        self.app.root.after(0, self.app.on_tray_click)
+    @dbus.service.signal("org.kde.StatusNotifierItem")
+    def NewIcon(self):
+        pass
 
-                    @dbus.service.method("org.kde.StatusNotifierItem", in_signature="ii", out_signature="")
-                    def SecondaryActivate(sni_self, x, y):
-                        self.app.root.after(0, self.app.show_window)
+    @dbus.service.signal("org.kde.StatusNotifierItem")
+    def NewToolTip(self):
+        pass
 
-                    @dbus.service.method("org.kde.StatusNotifierItem", in_signature="ii", out_signature="")
-                    def ContextMenu(sni_self, x, y):
-                        self.app.root.after(0, self.app.show_window)
+    @dbus.service.signal("org.kde.StatusNotifierItem", signature="s")
+    def NewStatus(self, status):
+        pass
 
-                    @dbus.service.signal("org.kde.StatusNotifierItem")
-                    def NewIcon(sni_self):
-                        pass
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
+    def Get(self, iface, prop):
+        return self.GetAll(iface).get(prop, "")
 
-                    @dbus.service.signal("org.kde.StatusNotifierItem")
-                    def NewToolTip(sni_self):
-                        pass
+    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="s", out_signature="a{sv}")
+    def GetAll(self, iface):
+        is_active = self.app.player.is_active()
+        icon = "media-playback-start" if is_active else "audio-volume-high"
+        status = "NeedsAttention" if is_active else "Active"
+        tip_title = "Text-to-Speech (Super + S)"
+        tip_text = "🔊 Speaking text... (Click to stop)" if is_active else "🔊 Click to speak copied text (Super+S)\nRight-click to open reader"
 
-                    @dbus.service.signal("org.kde.StatusNotifierItem", signature="s")
-                    def NewStatus(sni_self, status):
-                        pass
-
-                    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
-                    def Get(sni_self, iface, prop):
-                        return sni_self.GetAll(iface).get(prop, "")
-
-                    @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="s", out_signature="a{sv}")
-                    def GetAll(sni_self, iface):
-                        is_active = self.app.player.is_active()
-                        icon = "media-playback-start" if is_active else "audio-volume-high"
-                        status = "NeedsAttention" if is_active else "Active"
-                        tip_title = "Text-to-Speech (Super + S)"
-                        tip_text = "🔊 Speaking text... (Click to stop)" if is_active else "🔊 Click to speak copied clipboard text\nRight-click to open reader"
-
-                        return {
-                            "Category": "ApplicationStatus",
-                            "Id": "clipboard-tts",
-                            "Title": "Text to Voice",
-                            "Status": status,
-                            "IconName": icon,
-                            "OverlayIconName": "",
-                            "AttentionIconName": "media-playback-start",
-                            "AttentionMovieName": "",
-                            "IconThemePath": "",
-                            "ItemIsMenu": False,
-                            "ToolTip": dbus.Struct(
-                                (icon, dbus.Array([], signature="(iiay)"), tip_title, tip_text),
-                                signature="sa(iiay)ss"
-                            ),
-                        }
-
-                self.sni_object = SNI()
-                watcher = bus.get_object("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher")
-                watcher_iface = dbus.Interface(watcher, "org.kde.StatusNotifierWatcher")
-                watcher_iface.RegisterStatusNotifierItem(service_name)
-
-                loop = GLib.MainLoop()
-                loop.run()
-            except Exception as e:
-                print(f"Tray registration error: {e}")
-
-        threading.Thread(target=tray_thread, daemon=True).start()
-
-    def update(self):
-        if self.sni_object:
-            try:
-                self.sni_object.NewIcon()
-                self.sni_object.NewToolTip()
-                is_active = self.app.player.is_active()
-                self.sni_object.NewStatus("NeedsAttention" if is_active else "Active")
-            except Exception:
-                pass
+        return {
+            "Category": "ApplicationStatus",
+            "Id": "clipboard-tts",
+            "Title": "Text to Speech Reader",
+            "Status": status,
+            "IconName": icon,
+            "OverlayIconName": "",
+            "AttentionIconName": "media-playback-start",
+            "AttentionMovieName": "",
+            "IconThemePath": "",
+            "ItemIsMenu": False,
+            "ToolTip": dbus.Struct(
+                (icon, dbus.Array([], signature="(iiay)"), tip_title, tip_text),
+                signature="sa(iiay)ss"
+            ),
+        }
 
 
 class FloatingHud:
@@ -511,12 +497,12 @@ class TTSAppWindow:
 
         self.player = TTSPlayer(on_state_change=self.on_player_state_change)
         self.hud = FloatingHud(self.root, on_stop=self.player.stop, on_click=self.show_window)
-        self.tray = TTSTraySNI(self)
+        self.tray_sni = None
 
         self._build_ui()
         self._start_socket_server()
         self._start_evdev_listener()
-        self.tray.start()
+        self._start_tray_icon()
 
         if start_minimized:
             self.root.withdraw()
@@ -524,6 +510,7 @@ class TTSAppWindow:
             self.root.deiconify()
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        print(f"[TTS Daemon] Initialized successfully with voice '{self.config.get('voice')}'", flush=True)
 
     def _build_ui(self):
         main = tk.Frame(self.root, bg=self.bg_color)
@@ -646,7 +633,7 @@ class TTSAppWindow:
         )
         btn_clear.pack(side="right")
 
-        # 3. Main Split View: Text Editor & Settings/History Notebook
+        # 3. Main Split View: Text Editor & Settings/History
         content_frame = tk.Frame(main, bg=self.bg_color)
         content_frame.pack(fill="both", expand=True)
 
@@ -675,7 +662,7 @@ class TTSAppWindow:
         self.info_lbl = tk.Label(left_box, text="0 words | 0 characters", font=("Sans", 9), bg=self.bg_color, fg="#6c7086")
         self.info_lbl.pack(anchor="w", pady=(4, 0))
 
-        # Right Column: Voice Controls & History tabs
+        # Right Column: Voice Controls & History
         right_box = tk.Frame(content_frame, bg=self.surface_color, width=280)
         right_box.pack(side="right", fill="y")
         right_box.pack_propagate(False)
@@ -801,7 +788,7 @@ class TTSAppWindow:
 
     def on_player_state_change(self, state, extra_info=""):
         def update():
-            self.tray.update()
+            self._update_tray()
             if state == TTSPlayer.STATE_PLAYING:
                 self.status_badge.config(text="● Speaking...", fg=self.green_color, bg="#1c3024")
                 self.btn_pause.config(text="⏸️ Pause")
@@ -823,18 +810,53 @@ class TTSAppWindow:
 
         self.root.after(0, update)
 
+    def _update_tray(self):
+        if self.tray_sni:
+            try:
+                self.tray_sni.NewIcon()
+                self.tray_sni.NewToolTip()
+                is_active = self.player.is_active()
+                self.tray_sni.NewStatus("NeedsAttention" if is_active else "Active")
+            except Exception:
+                pass
+
+    def _start_tray_icon(self):
+        """Register Freedesktop StatusNotifierItem for KDE Plasma bottom taskbar."""
+        def tray_worker():
+            try:
+                from gi.repository import GLib
+
+                dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+                bus = dbus.SessionBus()
+                service_name = f"org.kde.StatusNotifierItem-{os.getpid()}-2"
+                dbus.service.BusName(service_name, bus)
+                self.tray_sni = TTSSystemTraySNI(bus, self)
+
+                watcher = bus.get_object("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher")
+                watcher_iface = dbus.Interface(watcher, "org.kde.StatusNotifierWatcher")
+                watcher_iface.RegisterStatusNotifierItem(service_name)
+                print(f"[TTS Tray] Registered {service_name} with KDE StatusNotifierWatcher", flush=True)
+
+                loop = GLib.MainLoop()
+                loop.run()
+            except Exception as e:
+                print(f"[TTS Tray] Registration error: {e}", flush=True)
+
+        threading.Thread(target=tray_worker, daemon=True).start()
+
     def on_tray_click(self):
         """Action when user clicks the bottom panel widget."""
         if self.player.is_active():
+            print("[TTS] Tray clicked -> stopping playback", flush=True)
             self.player.stop()
         else:
+            print("[TTS] Tray clicked -> reading clipboard", flush=True)
             self.read_clipboard()
 
-    def read_clipboard(self):
-        """Read current text from clipboard, update text box, and speak."""
-        text = get_clipboard_text()
+    def speak_custom_text(self, text):
+        """Load text into editor, save to history, and speak it."""
+        text = text.strip()
         if not text:
-            self.hud.show_toast("Clipboard is empty! Copy text with Ctrl+C first.", icon="⚠️")
             return
 
         self.text_editor.delete("1.0", "end")
@@ -849,19 +871,24 @@ class TTSAppWindow:
             pitch_hz=self.config.get("pitch", 0)
         )
 
+    def read_clipboard(self):
+        """Read current text from clipboard, update text box, and speak."""
+        text = get_clipboard_text()
+        if not text:
+            print("[TTS] Clipboard is empty!", flush=True)
+            self.hud.show_toast("Clipboard is empty! Copy text with Ctrl+C first.", icon="⚠️")
+            return
+
+        print(f"[TTS] Reading clipboard: {text[:60]}...", flush=True)
+        self.speak_custom_text(text)
+
     def speak_editor_text(self):
         text = self.text_editor.get("1.0", "end-1c").strip()
         if not text:
             self.hud.show_toast("Please type or paste some text first.", icon="ℹ️")
             return
 
-        self._add_to_history(text)
-        self.player.speak(
-            text,
-            voice=self.config.get("voice", "en-US-JennyNeural"),
-            rate_percent=self.config.get("rate", 0),
-            pitch_hz=self.config.get("pitch", 0)
-        )
+        self.speak_custom_text(text)
 
     def clear_editor(self):
         self.text_editor.delete("1.0", "end")
@@ -891,10 +918,7 @@ class TTSAppWindow:
             idx = sel[0]
             if 0 <= idx < len(self.history):
                 text = self.history[idx]["text"]
-                self.text_editor.delete("1.0", "end")
-                self.text_editor.insert("1.0", text)
-                self.update_word_count()
-                self.speak_editor_text()
+                self.speak_custom_text(text)
 
     def clear_history(self):
         self.history = []
@@ -924,12 +948,22 @@ class TTSAppWindow:
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 sock.bind(SOCKET_PATH)
                 sock.listen(5)
+                print(f"[TTS Socket] Listening on {SOCKET_PATH}", flush=True)
                 while True:
                     conn, _ = sock.accept()
-                    data = conn.recv(4096).decode("utf-8", errors="ignore").strip()
+                    data = conn.recv(65536).decode("utf-8", errors="ignore").strip()
                     cmd = data.split(" ", 1)[0]
                     if cmd == "SPEAK":
                         self.root.after(0, self.read_clipboard)
+                        conn.sendall(b"OK\n")
+                    elif cmd == "SPEAK_B64":
+                        parts = data.split(" ", 1)
+                        if len(parts) > 1:
+                            try:
+                                raw_text = base64.b64decode(parts[1]).decode("utf-8", errors="ignore")
+                                self.root.after(0, lambda t=raw_text: self.speak_custom_text(t))
+                            except Exception as ex:
+                                print(f"[TTS] Decode error: {ex}", flush=True)
                         conn.sendall(b"OK\n")
                     elif cmd == "STOP":
                         self.root.after(0, self.player.stop)
@@ -949,11 +983,11 @@ class TTSAppWindow:
                         parts = data.split(" ", 1)
                         if len(parts) > 1:
                             t = parts[1]
-                            self.root.after(0, lambda: self.player.speak(t))
+                            self.root.after(0, lambda text=t: self.speak_custom_text(text))
                         conn.sendall(b"OK\n")
                     conn.close()
             except Exception as e:
-                print(f"Socket server error: {e}")
+                print(f"Socket server error: {e}", flush=True)
 
         threading.Thread(target=server_loop, daemon=True).start()
 
@@ -1004,6 +1038,7 @@ class TTSAppWindow:
                                     elif code == KEY_S and val == 1 and meta_down:
                                         if now - last_trigger > 0.6:
                                             last_trigger = now
+                                            print("[TTS] Super + S shortcut detected via evdev!", flush=True)
                                             self.root.after(0, self.read_clipboard)
                 except Exception:
                     pass
@@ -1038,7 +1073,12 @@ def main():
 
     # CLI triggers
     if "--speak" in args:
-        if send_socket_command("SPEAK"):
+        text = get_clipboard_text()
+        if text:
+            b64 = base64.b64encode(text.encode("utf-8")).decode("utf-8")
+            if send_socket_command(f"SPEAK_B64 {b64}"):
+                sys.exit(0)
+        elif send_socket_command("SPEAK"):
             sys.exit(0)
     elif "--stop" in args:
         if send_socket_command("STOP"):
@@ -1053,7 +1093,7 @@ def main():
     # Check if daemon is already running
     if send_socket_command("PING"):
         if "--daemon" in args:
-            print("Clipboard TTS daemon is already running.")
+            print("Clipboard TTS daemon is already running.", flush=True)
             sys.exit(0)
         else:
             send_socket_command("SHOW")
