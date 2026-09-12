@@ -498,6 +498,9 @@ class TTSAppWindow:
         self.player = TTSPlayer(on_state_change=self.on_player_state_change)
         self.hud = FloatingHud(self.root, on_stop=self.player.stop, on_click=self.show_window)
         self.tray_sni = None
+        self.tray_bus = None
+        self.tray_bus_name = None
+        self.tray_glib_loop = None
 
         self._build_ui()
         self._start_socket_server()
@@ -829,8 +832,12 @@ class TTSAppWindow:
                 dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
                 bus = dbus.SessionBus()
                 service_name = f"org.kde.StatusNotifierItem-{os.getpid()}-2"
-                dbus.service.BusName(service_name, bus)
-                self.tray_sni = TTSSystemTraySNI(bus, self)
+                bus_name = dbus.service.BusName(service_name, bus)
+                sni = TTSSystemTraySNI(bus, self)
+
+                self.tray_bus = bus
+                self.tray_bus_name = bus_name
+                self.tray_sni = sni
 
                 watcher = bus.get_object("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher")
                 watcher_iface = dbus.Interface(watcher, "org.kde.StatusNotifierWatcher")
@@ -838,6 +845,7 @@ class TTSAppWindow:
                 print(f"[TTS Tray] Registered {service_name} with KDE StatusNotifierWatcher", flush=True)
 
                 loop = GLib.MainLoop()
+                self.tray_glib_loop = loop
                 loop.run()
             except Exception as e:
                 print(f"[TTS Tray] Registration error: {e}", flush=True)
