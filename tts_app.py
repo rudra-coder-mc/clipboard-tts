@@ -708,101 +708,114 @@ class TTSSystemTraySNI(dbus.service.Object):
 
 class FloatingHud:
     """
-    Sleek, borderless pill overlay positioned at top-center of screen.
-    Unfocusable so it never steals focus from the user's active editor/browser.
+    Smooth Dynamic Island–style floating pill overlay powered by GTK 4 +
+    gtk4-layer-shell (Wayland Overlay Layer) with Cairo animations.
+    Runs as a tiny warm helper process so it never steals focus or conflicts
+    with Tkinter's main loop, and auto-restarts if closed.
     """
     def __init__(self, root, on_stop=None, on_click=None):
         self.root = root
         self.on_stop = on_stop
         self.on_click = on_click
-        self.window = tk.Toplevel(root)
-        self.window.withdraw()
-        self.window.overrideredirect(True)
-        self.window.attributes("-topmost", True)
+        self._proc = None
+        self._lock = threading.Lock()
+        self._script = os.path.join(APP_DIR, "hud_overlay.py")
+        self._closed = False
+        self._fallback = None
+        self._ensure_proc()
+        atexit.register(self.shutdown)
 
+    def _ensure_proc(self):
+        if self._closed or not os.path.isfile(self._script):
+            return None
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return self._proc
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, self._script],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+                self._proc = proc
+                threading.Thread(target=self._read_events, args=(proc,), daemon=True).start()
+                return proc
+            except Exception as exc:
+                print(f"[TTS HUD] Failed to launch GTK4 overlay: {exc}", flush=True)
+                self._proc = None
+                return None
+
+    def _read_events(self, proc):
         try:
-            self.window.wm_attributes("-type", "notification")
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except Exception:
+                    continue
+                ev = msg.get("event")
+                if ev == "stop" and self.on_stop:
+                    self.root.after(0, self.on_stop)
+                elif ev == "click" and self.on_click:
+                    self.root.after(0, self.on_click)
         except Exception:
             pass
 
-        self.frame = tk.Frame(self.window, bg="#181825", highlightthickness=2, highlightbackground="#89b4fa", cursor="hand2")
-        self.frame.pack(fill="both", expand=True)
-
-        self.icon_lbl = tk.Label(self.frame, text="🔊", font=("Sans", 13), bg="#181825", fg="#89b4fa")
-        self.icon_lbl.pack(side="left", padx=(12, 6), pady=6)
-
-        self.text_lbl = tk.Label(self.frame, text="", font=("Sans", 10, "bold"), bg="#181825", fg="#cdd6f4")
-        self.text_lbl.pack(side="left", padx=(0, 10), pady=6)
-
-        self.stop_btn = tk.Label(
-            self.frame,
-            text="⏹ Stop",
-            font=("Sans", 9, "bold"),
-            bg="#313244",
-            fg="#f38ba8",
-            padx=8,
-            pady=3,
-            cursor="hand2"
-        )
-        self.stop_btn.pack(side="right", padx=(0, 10), pady=6)
-        self.stop_btn.bind("<Button-1>", lambda e: self.on_stop() if self.on_stop else None)
-        self.stop_btn.bind("<Enter>", lambda e: self.stop_btn.config(bg="#f38ba8", fg="#181825"))
-        self.stop_btn.bind("<Leave>", lambda e: self.stop_btn.config(bg="#313244", fg="#f38ba8"))
-
-        if self.on_click:
-            self.frame.bind("<Button-1>", lambda e: self.on_click())
-            self.icon_lbl.bind("<Button-1>", lambda e: self.on_click())
-            self.text_lbl.bind("<Button-1>", lambda e: self.on_click())
-
-        self.hide_timer = None
-
-    def _center(self, width, height):
-        screen_w = self.window.winfo_screenwidth()
-        x = (screen_w - width) // 2
-        y = 35
-        self.window.geometry(f"{width}x{height}+{x}+{y}")
+    def _send(self, payload):
+        proc = self._ensure_proc()
+        if not proc or not proc.stdin:
+            return False
+        data = json.dumps(payload) + "\n"
+        with self._lock:
+            try:
+                proc.stdin.write(data)
+                proc.stdin.flush()
+                return True
+            except Exception:
+                self._proc = None
+                return False
 
     def show(self, text, state=TTSPlayer.STATE_PLAYING):
-        if self.hide_timer:
-            self.window.after_cancel(self.hide_timer)
-            self.hide_timer = None
-
-        snippet = text.replace("\n", " ").strip()
-        if len(snippet) > 42:
-            snippet = snippet[:40] + "..."
-
         if state == TTSPlayer.STATE_SYNTHESIZING:
-            self.icon_lbl.config(text="⚡", fg="#f9e2af")
-            self.text_lbl.config(text="Generating Natural Voice...", fg="#f9e2af")
-            self.frame.config(highlightbackground="#f9e2af")
+            hud_state = "synthesizing"
         elif state == TTSPlayer.STATE_PAUSED:
-            self.icon_lbl.config(text="⏸️", fg="#fab387")
-            self.text_lbl.config(text=f"Paused: \"{snippet}\"", fg="#fab387")
-            self.frame.config(highlightbackground="#fab387")
+            hud_state = "paused"
         else:
-            self.icon_lbl.config(text="🔊", fg="#a6e3a1")
-            self.text_lbl.config(text=f"Speaking: \"{snippet}\"", fg="#cdd6f4")
-            self.frame.config(highlightbackground="#a6e3a1")
-
-        self._center(460, 44)
-        self.window.deiconify()
-        self.window.lift()
-        self.window.attributes("-topmost", True)
+            hud_state = "speaking"
+        self._send({"cmd": "show", "state": hud_state, "text": text or ""})
 
     def show_toast(self, message, icon="ℹ️", duration_ms=2500):
-        if self.hide_timer:
-            self.window.after_cancel(self.hide_timer)
-        self.icon_lbl.config(text=icon, fg="#89b4fa")
-        self.text_lbl.config(text=message, fg="#cdd6f4")
-        self.frame.config(highlightbackground="#89b4fa")
-        self._center(440, 44)
-        self.window.deiconify()
-        self.window.lift()
-        self.window.attributes("-topmost", True)
-        self.hide_timer = self.window.after(duration_ms, self.hide)
+        self._send({
+            "cmd": "toast",
+            "text": message or "",
+            "icon": icon or "",
+            "duration_ms": int(duration_ms),
+        })
 
     def hide(self):
-        self.window.withdraw()
+        self._send({"cmd": "hide"})
+
+    def shutdown(self):
+        self._closed = True
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+        if proc and proc.poll() is None:
+            try:
+                if proc.stdin:
+                    proc.stdin.write('{"cmd":"quit"}\n')
+                    proc.stdin.flush()
+                proc.wait(timeout=0.8)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
 
 
 class TTSAppWindow:
