@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
 """
 🔊 Clipboard Text-to-Speech (TTS) & Voice Reader for Linux
-KDE Plasma 6 (Wayland & X11) - Powered by Microsoft Edge Neural Voices
+KDE Plasma 6 (Wayland & X11) - Powered by Kokoro-82M (Full FP32 ONNX)
 
 Features:
-- Ultra-natural studio neural voices (Jenny, Guy, Sonia, Neerja, etc.)
+- High-quality offline Kokoro-82M neural English voices (US & UK, 27 presets)
+- Isolated Python 3.12 Kokoro worker so OS Python upgrades never break TTS
+- Chunked streaming playback: long clipboard text starts speaking in <1s
 - 1-click & global shortcut (Super + S) to read copied text
 - KDE Plasma System Tray / Bottom Panel StatusNotifierItem widget
 - Floating borderless mini-HUD overlay showing playback status & instant stop
-- Full GUI with text editor, speed/pitch controls, voice selector, and history
+- Full GUI with text editor, speed controls, voice selector, and history
 - UNIX socket IPC and direct evdev kernel shortcut listener
-- Systemd user service & XDG autostart
+- Systemd user service
 """
 
 import os
+import re
 import sys
 import time
 import json
+import queue
 import socket
 import signal
+import atexit
 import asyncio
 import threading
 import subprocess
@@ -36,29 +41,244 @@ CONFIG_DIR = os.path.expanduser("~/.config/clipboard-tts")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 HISTORY_FILE = os.path.join(CONFIG_DIR, "history.json")
 CACHE_DIR = os.path.expanduser("~/.cache/clipboard-tts")
+KOKORO_VENV_PYTHON = os.path.expanduser("~/.local/share/clipboard-tts/kokoro-venv/bin/python")
+KOKORO_MODEL_DIR = os.path.expanduser("~/.local/share/clipboard-tts/kokoro")
+KOKORO_WORKER_SCRIPT = os.path.join(APP_DIR, "kokoro_worker.py")
 SOCKET_PATH = "/tmp/clipboard_tts.sock"
+DEFAULT_VOICE = "af_heart"
+
+
+def split_text_chunks(text, max_chars=320):
+    """Split text into natural sentence chunks so long readings start playing quickly."""
+    text = re.sub(r"\r\n?", "\n", text).strip()
+    if not text:
+        return []
+    if len(text) <= max_chars:
+        return [text]
+
+    # Split on blank lines / newlines first, then sentence boundaries.
+    segments = []
+    for para in re.split(r"\n+", text):
+        para = para.strip()
+        if not para:
+            continue
+        for sent in re.split(r"(?<=[.!?])\s+", para):
+            sent = sent.strip()
+            if sent:
+                segments.append(sent)
+
+    chunks = []
+    current = ""
+    for seg in segments:
+        if len(seg) > max_chars:
+            if current:
+                chunks.append(current)
+                current = ""
+            # Break very long sentence on clause punctuation or word boundaries.
+            words = seg.split()
+            buf = ""
+            for w in words:
+                candidate = f"{buf} {w}".strip() if buf else w
+                if len(candidate) > max_chars and buf:
+                    chunks.append(buf)
+                    buf = w
+                else:
+                    buf = candidate
+            if buf:
+                chunks.append(buf)
+        elif not current:
+            current = seg
+        elif len(current) + 1 + len(seg) <= max_chars:
+            current = f"{current} {seg}"
+        else:
+            chunks.append(current)
+            current = seg
+
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+class KokoroClient:
+    """Manages a persistent Kokoro-82M ONNX worker subprocess (Python 3.12 venv)."""
+
+    def __init__(self, python_bin=KOKORO_VENV_PYTHON, worker_script=KOKORO_WORKER_SCRIPT, model_dir=KOKORO_MODEL_DIR):
+        self.python_bin = python_bin
+        self.worker_script = worker_script
+        self.model_dir = model_dir
+        self._proc = None
+        self._lock = threading.Lock()
+        self._stderr_thread = None
+        self._next_id = 1
+        self.available_voices = []
+
+    def _log_stderr(self, proc):
+        try:
+            for line in proc.stderr:
+                line = line.strip()
+                if line:
+                    print(f"[Kokoro Worker] {line}", flush=True)
+        except Exception:
+            pass
+
+    def _is_running(self):
+        return self._proc is not None and self._proc.poll() is None
+
+    def _ensure_started_locked(self):
+        if self._is_running():
+            return
+        if not os.path.isfile(self.python_bin):
+            raise FileNotFoundError(f"Kokoro venv Python not found: {self.python_bin}")
+        if not os.path.isfile(self.worker_script):
+            raise FileNotFoundError(f"Kokoro worker script not found: {self.worker_script}")
+
+        env = os.environ.copy()
+        env["KOKORO_MODEL_DIR"] = self.model_dir
+        env["PYTHONUNBUFFERED"] = "1"
+
+        t0 = time.time()
+        proc = subprocess.Popen(
+            [self.python_bin, self.worker_script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+        self._proc = proc
+        self._stderr_thread = threading.Thread(target=self._log_stderr, args=(proc,), daemon=True)
+        self._stderr_thread.start()
+
+        ready_line = proc.stdout.readline().strip()
+        if not ready_line:
+            self._terminate_locked()
+            raise RuntimeError("Kokoro worker exited before signaling ready")
+
+        msg = json.loads(ready_line)
+        if msg.get("event") != "ready":
+            err = msg.get("error", ready_line)
+            self._terminate_locked()
+            raise RuntimeError(f"Kokoro worker startup failed: {err}")
+
+        self.available_voices = msg.get("voices", [])
+        print(
+            f"[TTS] Kokoro-82M FP32 ready ({len(self.available_voices)} voices, loaded in {msg.get('load_s', time.time() - t0):.2f}s)",
+            flush=True,
+        )
+
+    def _terminate_locked(self):
+        proc = self._proc
+        self._proc = None
+        if not proc:
+            return
+        try:
+            if proc.poll() is None:
+                if proc.stdin:
+                    try:
+                        proc.stdin.write(json.dumps({"id": 0, "cmd": "quit"}) + "\n")
+                        proc.stdin.flush()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def warmup(self):
+        with self._lock:
+            self._ensure_started_locked()
+
+    def synthesize(self, text, output_path, voice=DEFAULT_VOICE, speed=1.0):
+        lang = "en-gb" if voice.startswith(("bf_", "bm_")) else "en-us"
+        with self._lock:
+            self._ensure_started_locked()
+            req_id = self._next_id
+            self._next_id += 1
+            payload = {
+                "id": req_id,
+                "cmd": "synth",
+                "text": text,
+                "voice": voice,
+                "speed": speed,
+                "lang": lang,
+                "out": output_path,
+            }
+            try:
+                self._proc.stdin.write(json.dumps(payload) + "\n")
+                self._proc.stdin.flush()
+                resp_line = self._proc.stdout.readline().strip()
+            except Exception as exc:
+                self._terminate_locked()
+                raise RuntimeError(f"Kokoro worker IPC error: {exc}") from exc
+
+            if not resp_line:
+                self._terminate_locked()
+                raise RuntimeError("Kokoro worker closed stdout unexpectedly")
+
+            resp = json.loads(resp_line)
+            if not resp.get("ok"):
+                raise RuntimeError(resp.get("error", "Unknown Kokoro synthesis error"))
+            return resp
+
+    def shutdown(self):
+        with self._lock:
+            self._terminate_locked()
+
 
 os.makedirs(CONFIG_DIR, exist_ok=True)
 os.makedirs(CACHE_DIR, exist_ok=True)
 
-# Pre-defined natural neural voices
+# Kokoro-82M English voices (full FP32 model: kokoro-v1.0.onnx + voices-v1.0.bin)
 VOICES = {
-    "en-US-JennyNeural": "Jenny (US Female - Natural Studio)",
-    "en-US-GuyNeural": "Guy (US Male - Natural Studio)",
-    "en-US-AriaNeural": "Aria (US Female - Expressive)",
-    "en-US-ChristopherNeural": "Christopher (US Male - Professional)",
-    "en-GB-SoniaNeural": "Sonia (UK Female - British)",
-    "en-GB-RyanNeural": "Ryan (UK Male - British)",
-    "en-IN-NeerjaNeural": "Neerja (India Female - Indian English)",
-    "en-IN-PrabhatNeural": "Prabhat (India Male - Indian English)",
-    "en-AU-NatashaNeural": "Natasha (Australia Female)",
-    "en-CA-ClaraNeural": "Clara (Canada Female)",
+    "af_heart": "Heart (US Female - Best Default)",
+    "af_bella": "Bella (US Female - Warm & Natural)",
+    "af_sarah": "Sarah (US Female - Clear Studio)",
+    "af_nicole": "Nicole (US Female - Soft & Smooth)",
+    "af_nova": "Nova (US Female - Bright)",
+    "af_sky": "Sky (US Female - Crisp)",
+    "af_aoede": "Aoede (US Female - Expressive)",
+    "af_jessica": "Jessica (US Female - Natural)",
+    "af_kore": "Kore (US Female - Balanced)",
+    "af_river": "River (US Female - Calm)",
+    "af_alloy": "Alloy (US Female - Neutral)",
+    "am_michael": "Michael (US Male - Natural Studio)",
+    "am_adam": "Adam (US Male - Classic)",
+    "am_fenrir": "Fenrir (US Male - Deep & Clear)",
+    "am_puck": "Puck (US Male - Energetic)",
+    "am_echo": "Echo (US Male - Smooth)",
+    "am_eric": "Eric (US Male - Conversational)",
+    "am_liam": "Liam (US Male - Friendly)",
+    "am_onyx": "Onyx (US Male - Deep)",
+    "bf_emma": "Emma (UK Female - British Natural)",
+    "bf_isabella": "Isabella (UK Female - British Clear)",
+    "bf_alice": "Alice (UK Female - British)",
+    "bf_lily": "Lily (UK Female - British)",
+    "bm_george": "George (UK Male - British Classic)",
+    "bm_fable": "Fable (UK Male - British Storyteller)",
+    "bm_daniel": "Daniel (UK Male - British Clear)",
+    "bm_lewis": "Lewis (UK Male - British)",
 }
 
+VOICE_LABEL_TO_ID = {label: vid for vid, label in VOICES.items()}
+
+
+def normalize_voice(voice):
+    if voice in VOICES:
+        return voice
+    return DEFAULT_VOICE
+
+
 DEFAULT_CONFIG = {
-    "voice": "en-US-JennyNeural",
-    "rate": 0,       # -50% to +100%
-    "pitch": 0,      # -50Hz to +50Hz
+    "voice": DEFAULT_VOICE,
+    "rate": 0,       # -40% to +80% (mapped to Kokoro speed 0.6x–1.8x)
+    "pitch": 0,      # -40Hz to +40Hz (used only by Edge TTS fallback)
     "show_hud": True,
     "shortcut": "Super+S",
     "history_limit": 50,
@@ -152,8 +372,8 @@ def get_clipboard_text():
 
 class TTSPlayer:
     """
-    Handles audio synthesis via edge-tts (or espeak-ng fallback)
-    and playback control via mpv subprocess (play, pause, resume, stop).
+    Handles audio synthesis via local Kokoro-82M FP32 (isolated Python 3.12 worker)
+    with chunked streaming playback via mpv, plus Edge TTS / espeak-ng fallbacks.
     """
     STATE_IDLE = "IDLE"
     STATE_SYNTHESIZING = "SYNTHESIZING"
@@ -166,7 +386,23 @@ class TTSPlayer:
         self.current_process = None
         self.current_text = ""
         self.lock = threading.Lock()
-        self._cancel_flag = False
+        self._cancel_event = threading.Event()
+        self._run_id = 0
+        self.kokoro = KokoroClient()
+
+    def warmup(self):
+        """Preload Kokoro model in background so the first shortcut press is instant."""
+        def _warm():
+            try:
+                self.kokoro.warmup()
+            except Exception as e:
+                print(f"[TTS] Kokoro warmup error: {e}", flush=True)
+
+        threading.Thread(target=_warm, daemon=True).start()
+
+    def shutdown(self):
+        self.stop()
+        self.kokoro.shutdown()
 
     def set_state(self, new_state, extra_info=""):
         with self.lock:
@@ -179,20 +415,22 @@ class TTSPlayer:
 
     def stop(self):
         """Immediately stop any active synthesis and audio playback."""
-        self._cancel_flag = True
         with self.lock:
-            if self.current_process:
+            self._cancel_event.set()
+            proc = self.current_process
+            state = self.state
+            self.current_process = None
+        if proc:
+            try:
+                if state == self.STATE_PAUSED:
+                    os.kill(proc.pid, signal.SIGCONT)
+                proc.terminate()
+                proc.wait(timeout=0.4)
+            except Exception:
                 try:
-                    if self.state == self.STATE_PAUSED:
-                        os.kill(self.current_process.pid, signal.SIGCONT)
-                    self.current_process.terminate()
-                    self.current_process.wait(timeout=0.4)
+                    proc.kill()
                 except Exception:
-                    try:
-                        self.current_process.kill()
-                    except Exception:
-                        pass
-                self.current_process = None
+                    pass
         print("[TTS] Playback stopped.", flush=True)
         self.set_state(self.STATE_IDLE)
 
@@ -219,92 +457,185 @@ class TTSPlayer:
         if self.on_state_change:
             self.on_state_change(self.state, self.current_text)
 
-    def speak(self, text, voice="en-US-JennyNeural", rate_percent=0, pitch_hz=0):
-        """Speak given text in a background thread."""
+    def _safe_remove(self, path):
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+
+    def _play_file(self, audio_path, cancel_event, run_id):
+        if cancel_event.is_set():
+            return False
+        proc = subprocess.Popen(
+            ["mpv", "--no-video", "--really-quiet", audio_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
+        )
+        with self.lock:
+            if self._run_id != run_id or cancel_event.is_set():
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                return False
+            self.current_process = proc
+        proc.wait()
+        with self.lock:
+            if self.current_process is proc:
+                self.current_process = None
+        return not cancel_event.is_set()
+
+    def _fallback_synthesize(self, text, voice, rate_percent, pitch_hz):
+        """Fallback to edge-tts (if installed) and finally espeak-ng."""
+        out_file = os.path.join(CACHE_DIR, f"speech_fb_{int(time.time()*1000)}.mp3")
+        rate_str = f"{rate_percent:+d}%" if rate_percent != 0 else "+0%"
+        pitch_str = f"{pitch_hz:+d}Hz" if pitch_hz != 0 else "+0Hz"
+        edge_voice = voice if voice.startswith("en-") else "en-US-JennyNeural"
+
+        try:
+            import edge_tts
+
+            async def _synth():
+                comm = edge_tts.Communicate(text, edge_voice, rate=rate_str, pitch=pitch_str)
+                await comm.save(out_file)
+
+            asyncio.run(_synth())
+            if os.path.exists(out_file) and os.path.getsize(out_file) > 100:
+                print(f"[TTS] Fallback Edge TTS complete ({os.path.getsize(out_file)/1024:.1f} KB)", flush=True)
+                return out_file
+        except Exception as e:
+            print(f"[TTS] Edge neural engine unavailable: {e}", flush=True)
+            self._safe_remove(out_file)
+
+        print("[TTS] Falling back to offline engine (espeak-ng)...", flush=True)
+        wav_file = os.path.join(CACHE_DIR, f"speech_espeak_{int(time.time()*1000)}.wav")
+        try:
+            subprocess.run(["espeak-ng", "-w", wav_file, text], timeout=15, check=True)
+            if os.path.exists(wav_file) and os.path.getsize(wav_file) > 100:
+                return wav_file
+        except Exception as e2:
+            print(f"[TTS] espeak-ng fallback failed: {e2}", flush=True)
+            self._safe_remove(wav_file)
+        return None
+
+    def speak(self, text, voice=DEFAULT_VOICE, rate_percent=0, pitch_hz=0):
+        """Speak given text in a background thread using Kokoro-82M FP32."""
         text = text.strip()
         if not text:
             return
 
+        voice = normalize_voice(voice)
+        speed = max(0.5, min(2.0, 1.0 + (rate_percent / 100.0)))
+
         self.stop()
-        self._cancel_flag = False
-        self.current_text = text
+        cancel_event = threading.Event()
+        with self.lock:
+            self._run_id += 1
+            run_id = self._run_id
+            self._cancel_event = cancel_event
+            self.current_text = text
 
         def worker():
             words_count = len(text.split())
-            print(f"[TTS] Synthesizing {words_count} words using {voice} (rate: {rate_percent:+d}%, pitch: {pitch_hz:+d}Hz)...", flush=True)
+            chunks = split_text_chunks(text, max_chars=320)
+            print(
+                f"[TTS] Synthesizing {words_count} words ({len(chunks)} chunk(s)) "
+                f"with Kokoro '{voice}' (speed: {speed:.2f}x)...",
+                flush=True,
+            )
             self.set_state(self.STATE_SYNTHESIZING, text)
-            out_file = os.path.join(CACHE_DIR, f"speech_{int(time.time()*1000)}.mp3")
 
-            rate_str = f"{rate_percent:+d}%" if rate_percent != 0 else "+0%"
-            pitch_str = f"{pitch_hz:+d}Hz" if pitch_hz != 0 else "+0Hz"
+            chunk_q = queue.Queue(maxsize=2)
+            producer_state = {"kokoro_failed": False, "first_chunk_ok": False}
 
-            t0 = time.time()
-            success = False
-            # 1. Primary Engine: edge-tts (Neural studio quality)
+            def _put(item):
+                while not cancel_event.is_set():
+                    try:
+                        chunk_q.put(item, timeout=0.1)
+                        return True
+                    except queue.Full:
+                        continue
+                return False
+
+            def producer():
+                stamp = int(time.time() * 1000)
+                for idx, chunk in enumerate(chunks):
+                    if cancel_event.is_set():
+                        break
+                    out_file = os.path.join(CACHE_DIR, f"kokoro_{stamp}_{idx}.wav")
+                    try:
+                        info = self.kokoro.synthesize(chunk, out_file, voice=voice, speed=speed)
+                        if cancel_event.is_set() or not os.path.exists(out_file) or os.path.getsize(out_file) <= 100:
+                            self._safe_remove(out_file)
+                            break
+                        producer_state["first_chunk_ok"] = True
+                        print(
+                            f"[TTS] Kokoro chunk {idx + 1}/{len(chunks)} ready in {info['synth_s']:.2f}s "
+                            f"({info['duration_s']:.2f}s audio, {os.path.getsize(out_file)/1024:.1f} KB)",
+                            flush=True,
+                        )
+                        if not _put((out_file, chunk)):
+                            self._safe_remove(out_file)
+                            break
+                    except Exception as exc:
+                        self._safe_remove(out_file)
+                        print(f"[TTS] Kokoro engine error on chunk {idx + 1}: {exc}", flush=True)
+                        if idx == 0:
+                            producer_state["kokoro_failed"] = True
+                        break
+                _put(None)
+
+            prod_thread = threading.Thread(target=producer, daemon=True)
+            prod_thread.start()
+
+            played_any = False
             try:
-                import edge_tts
+                while not cancel_event.is_set():
+                    try:
+                        item = chunk_q.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    if item is None:
+                        break
+                    audio_path, chunk_text = item
+                    try:
+                        if not played_any:
+                            self.set_state(self.STATE_PLAYING, text)
+                            print("[TTS] Starting audio playback...", flush=True)
+                            played_any = True
+                        self._play_file(audio_path, cancel_event, run_id)
+                    finally:
+                        self._safe_remove(audio_path)
 
-                async def _synth():
-                    comm = edge_tts.Communicate(text, voice, rate=rate_str, pitch=pitch_str)
-                    await comm.save(out_file)
+                if not played_any and producer_state["kokoro_failed"] and not cancel_event.is_set():
+                    fb_file = self._fallback_synthesize(text, voice, rate_percent, pitch_hz)
+                    if fb_file and not cancel_event.is_set():
+                        try:
+                            self.set_state(self.STATE_PLAYING, text)
+                            print("[TTS] Starting fallback audio playback...", flush=True)
+                            played_any = True
+                            self._play_file(fb_file, cancel_event, run_id)
+                        finally:
+                            self._safe_remove(fb_file)
 
-                asyncio.run(_synth())
-                if os.path.exists(out_file) and os.path.getsize(out_file) > 100:
-                    success = True
-                    synth_time = time.time() - t0
-                    print(f"[TTS] Neural synthesis complete in {synth_time:.2f}s ({os.path.getsize(out_file)/1024:.1f} KB)", flush=True)
-            except Exception as e:
-                print(f"[TTS] edge-tts error: {e}", flush=True)
-
-            if self._cancel_flag:
-                try:
-                    if os.path.exists(out_file):
-                        os.remove(out_file)
-                except Exception:
-                    pass
-                self.set_state(self.STATE_IDLE)
-                return
-
-            # 2. Offline fallback: espeak-ng if edge-tts failed
-            if not success:
-                print("[TTS] Falling back to offline engine (espeak-ng)...", flush=True)
-                wav_file = os.path.join(CACHE_DIR, f"speech_{int(time.time()*1000)}.wav")
-                try:
-                    subprocess.run(["espeak-ng", "-w", wav_file, text], timeout=15, check=True)
-                    out_file = wav_file
-                    success = True
-                except Exception as e2:
-                    print(f"[TTS] espeak-ng fallback failed: {e2}", flush=True)
-
-            if not success or self._cancel_flag:
-                self.set_state(self.STATE_IDLE)
-                return
-
-            # 3. Play audio via mpv
-            self.set_state(self.STATE_PLAYING, text)
-            print(f"[TTS] Starting audio playback...", flush=True)
-            try:
-                proc = subprocess.Popen(
-                    ["mpv", "--no-video", "--really-quiet", out_file],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL
-                )
-                with self.lock:
-                    self.current_process = proc
-
-                proc.wait()
-                print("[TTS] Playback finished.", flush=True)
+                if played_any and not cancel_event.is_set():
+                    print("[TTS] Playback finished.", flush=True)
             except Exception as e:
                 print(f"[TTS] Playback error: {e}", flush=True)
             finally:
+                # Drain and remove any unplayed pre-synthesized chunks.
+                while True:
+                    try:
+                        leftover = chunk_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if leftover is not None:
+                        self._safe_remove(leftover[0])
                 with self.lock:
-                    self.current_process = None
-                try:
-                    if os.path.exists(out_file):
-                        os.remove(out_file)
-                except Exception:
-                    pass
-                self.set_state(self.STATE_IDLE)
+                    is_current = self._run_id == run_id
+                if is_current:
+                    self.set_state(self.STATE_IDLE)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -493,6 +824,7 @@ class TTSAppWindow:
         self.root.configure(bg=self.bg_color)
 
         self.config = load_config()
+        self.config["voice"] = normalize_voice(self.config.get("voice"))
         self.history = load_history()
 
         self.player = TTSPlayer(on_state_change=self.on_player_state_change)
@@ -506,6 +838,7 @@ class TTSAppWindow:
         self._start_socket_server()
         self._start_evdev_listener()
         self._start_tray_icon()
+        self.player.warmup()
 
         if start_minimized:
             self.root.withdraw()
@@ -513,7 +846,7 @@ class TTSAppWindow:
             self.root.deiconify()
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-        print(f"[TTS Daemon] Initialized successfully with voice '{self.config.get('voice')}'", flush=True)
+        print(f"[TTS Daemon] Initialized successfully with Kokoro voice '{self.config.get('voice')}'", flush=True)
 
     def _build_ui(self):
         main = tk.Frame(self.root, bg=self.bg_color)
@@ -674,17 +1007,20 @@ class TTSAppWindow:
         settings_card = tk.Frame(right_box, bg=self.surface_color, padx=12, pady=10)
         settings_card.pack(fill="x")
 
-        tk.Label(settings_card, text="🎙️ Voice Engine Preset", font=("Sans", 10, "bold"), bg=self.surface_color, fg=self.accent_color).pack(anchor="w", pady=(0, 6))
+        tk.Label(settings_card, text="🎙️ Kokoro Voice (FP32 Offline)", font=("Sans", 10, "bold"), bg=self.surface_color, fg=self.accent_color).pack(anchor="w", pady=(0, 6))
 
-        self.voice_var = tk.StringVar(value=self.config.get("voice", "en-US-JennyNeural"))
-        voice_dropdown_values = list(VOICES.keys())
+        initial_voice = normalize_voice(self.config.get("voice"))
+        self.voice_var = tk.StringVar(value=VOICES[initial_voice])
+        voice_dropdown_values = list(VOICES.values())
         self.voice_cb = ttk.Combobox(settings_card, textvariable=self.voice_var, values=voice_dropdown_values, state="readonly", font=("Sans", 9))
         self.voice_cb.pack(fill="x", pady=(0, 12))
         self.voice_cb.bind("<<ComboboxSelected>>", self.on_config_change)
 
         # Speed / Rate Slider
         tk.Label(settings_card, text="⚡ Speech Speed / Rate", font=("Sans", 9, "bold"), bg=self.surface_color, fg="#cdd6f4").pack(anchor="w")
-        self.rate_val_lbl = tk.Label(settings_card, text=f"{self.config.get('rate', 0):+d}% (Normal)", font=("Sans", 8), bg=self.surface_color, fg="#a6adc8")
+        init_rate = self.config.get("rate", 0)
+        init_speed = max(0.5, min(2.0, 1.0 + (init_rate / 100.0)))
+        self.rate_val_lbl = tk.Label(settings_card, text=f"{init_rate:+d}% ({init_speed:.2f}x)", font=("Sans", 8), bg=self.surface_color, fg="#a6adc8")
         self.rate_val_lbl.pack(anchor="w", pady=(0, 2))
 
         self.rate_scale = tk.Scale(
@@ -700,11 +1036,11 @@ class TTSAppWindow:
             showvalue=0,
             command=self.on_rate_change
         )
-        self.rate_scale.set(self.config.get("rate", 0))
+        self.rate_scale.set(init_rate)
         self.rate_scale.pack(fill="x", pady=(0, 12))
 
         # Pitch Slider
-        tk.Label(settings_card, text="🎵 Voice Pitch", font=("Sans", 9, "bold"), bg=self.surface_color, fg="#cdd6f4").pack(anchor="w")
+        tk.Label(settings_card, text="🎵 Voice Pitch (fallback only)", font=("Sans", 9, "bold"), bg=self.surface_color, fg="#cdd6f4").pack(anchor="w")
         self.pitch_val_lbl = tk.Label(settings_card, text=f"{self.config.get('pitch', 0):+d}Hz", font=("Sans", 8), bg=self.surface_color, fg="#a6adc8")
         self.pitch_val_lbl.pack(anchor="w", pady=(0, 2))
 
@@ -772,7 +1108,8 @@ class TTSAppWindow:
 
     def on_rate_change(self, val):
         v = int(float(val))
-        label = f"{v:+d}%" if v != 0 else "0% (Normal)"
+        speed = max(0.5, min(2.0, 1.0 + (v / 100.0)))
+        label = f"{v:+d}% ({speed:.2f}x)" if v != 0 else "0% (1.00x)"
         self.rate_val_lbl.config(text=label)
         self.config["rate"] = v
         save_config(self.config)
@@ -785,7 +1122,8 @@ class TTSAppWindow:
         save_config(self.config)
 
     def on_config_change(self, event=None):
-        self.config["voice"] = self.voice_var.get()
+        selected = self.voice_var.get()
+        self.config["voice"] = VOICE_LABEL_TO_ID.get(selected, normalize_voice(selected))
         self.config["show_hud"] = self.hud_var.get()
         save_config(self.config)
 
@@ -874,7 +1212,7 @@ class TTSAppWindow:
 
         self.player.speak(
             text,
-            voice=self.config.get("voice", "en-US-JennyNeural"),
+            voice=normalize_voice(self.config.get("voice")),
             rate_percent=self.config.get("rate", 0),
             pitch_hz=self.config.get("pitch", 0)
         )
@@ -1000,17 +1338,29 @@ class TTSAppWindow:
         threading.Thread(target=server_loop, daemon=True).start()
 
     def _start_evdev_listener(self):
-        """Direct kernel evdev listener for Super + S shortcut."""
+        """Direct kernel evdev listener for exact Super + S shortcut (ignores Shift/Ctrl/Alt chords like Super+Shift+S)."""
         EVENT_FORMAT = 'llHHi'
         EVENT_SIZE = struct.calcsize(EVENT_FORMAT)
         EV_KEY = 1
         KEY_LEFTMETA = 125
         KEY_RIGHTMETA = 126
+        KEY_LEFTSHIFT = 42
+        KEY_RIGHTSHIFT = 54
+        KEY_LEFTCTRL = 29
+        KEY_RIGHTCTRL = 97
+        KEY_LEFTALT = 56
+        KEY_RIGHTALT = 100
         KEY_S = 31
+
+        META_KEYS = {KEY_LEFTMETA, KEY_RIGHTMETA}
+        OTHER_MOD_KEYS = {
+            KEY_LEFTSHIFT, KEY_RIGHTSHIFT,
+            KEY_LEFTCTRL, KEY_RIGHTCTRL,
+            KEY_LEFTALT, KEY_RIGHTALT,
+        }
 
         def listener_loop():
             last_trigger = 0.0
-            meta_down = False
 
             while True:
                 devices = glob.glob('/dev/input/event*')
@@ -1025,6 +1375,9 @@ class TTSAppWindow:
                 if not fds:
                     time.sleep(2.0)
                     continue
+
+                meta_down = set()
+                other_mod_down = set()
 
                 try:
                     while True:
@@ -1041,9 +1394,17 @@ class TTSAppWindow:
                                     continue
                                 _, _, ev_type, code, val = struct.unpack(EVENT_FORMAT, chunk)
                                 if ev_type == EV_KEY:
-                                    if code in (KEY_LEFTMETA, KEY_RIGHTMETA):
-                                        meta_down = (val == 1 or val == 2)
-                                    elif code == KEY_S and val == 1 and meta_down:
+                                    if code in META_KEYS:
+                                        if val in (1, 2):
+                                            meta_down.add((fd, code))
+                                        elif val == 0:
+                                            meta_down.discard((fd, code))
+                                    elif code in OTHER_MOD_KEYS:
+                                        if val in (1, 2):
+                                            other_mod_down.add((fd, code))
+                                        elif val == 0:
+                                            other_mod_down.discard((fd, code))
+                                    elif code == KEY_S and val == 1 and meta_down and not other_mod_down:
                                         if now - last_trigger > 0.6:
                                             last_trigger = now
                                             print("[TTS] Super + S shortcut detected via evdev!", flush=True)
@@ -1111,6 +1472,17 @@ def main():
 
     root = tk.Tk()
     app = TTSAppWindow(root, start_minimized=start_minimized)
+
+    def _cleanup_and_exit(*_args):
+        app.player.shutdown()
+        try:
+            root.quit()
+        except Exception:
+            pass
+
+    atexit.register(app.player.shutdown)
+    signal.signal(signal.SIGTERM, _cleanup_and_exit)
+    signal.signal(signal.SIGINT, _cleanup_and_exit)
     root.mainloop()
 
 

@@ -17,9 +17,25 @@ elif command -v pacman &>/dev/null; then
     sudo pacman -S --needed --noconfirm mpv ffmpeg wl-clipboard tk python-requests python-dbus espeak-ng || true
 fi
 
-# 2. Install Python requirements
-echo "• Installing Python TTS package..."
-python3 -m pip install --user -r "$APP_DIR/requirements.txt"
+# 2. Install Kokoro-82M FP32 in an isolated Python 3.12 environment
+echo "• Installing isolated Kokoro-82M TTS environment..."
+if ! command -v uv &>/dev/null; then
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+fi
+export PATH="$HOME/.local/bin:$PATH"
+KOKORO_VENV="$HOME/.local/share/clipboard-tts/kokoro-venv"
+KOKORO_DIR="$HOME/.local/share/clipboard-tts/kokoro"
+mkdir -p "$KOKORO_DIR"
+uv venv --python 3.12 "$KOKORO_VENV"
+uv pip install --python "$KOKORO_VENV/bin/python" kokoro-onnx
+if [ ! -f "$KOKORO_DIR/kokoro-v1.0.onnx" ]; then
+    curl -fL --retry 3 -o "$KOKORO_DIR/kokoro-v1.0.onnx" \
+        "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.onnx"
+fi
+if [ ! -f "$KOKORO_DIR/voices-v1.0.bin" ]; then
+    curl -fL --retry 3 -o "$KOKORO_DIR/voices-v1.0.bin" \
+        "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin"
+fi
 
 # 3. Configure Shortcuts, System Tray Widget, and Autostart
 echo "• Configuring shortcuts and system autostart..."

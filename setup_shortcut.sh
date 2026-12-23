@@ -55,23 +55,9 @@ if command -v kbuildsycoca6 &>/dev/null; then
 fi
 
 # 3. Configure Autostart on Boot / Login (XDG Autostart & Systemd User Service)
-AUTOSTART_DESKTOP="$AUTOSTART_DIR/clipboard-tts.desktop"
-cat <<EOF > "$AUTOSTART_DESKTOP"
-[Desktop Entry]
-Type=Application
-Name=Clipboard TTS Daemon
-GenericName=Text to Speech Daemon
-Comment=Starts Clipboard Text-to-Speech daemon on user login
-Exec=/usr/bin/python3 $APP_DIR/tts_app.py --daemon
-Icon=audio-volume-high
-Terminal=false
-Categories=Utility;AudioVideo;
-StartupNotify=false
-X-GNOME-Autostart-enabled=true
-X-KDE-autostart-after=panel
-X-KDE-autostart-phase=2
-EOF
-chmod +x "$AUTOSTART_DESKTOP"
+# systemd is the sole daemon owner. Keeping a second XDG autostart entry here
+# launches another tray item and races for the same IPC socket.
+rm -f "$AUTOSTART_DIR/clipboard-tts.desktop"
 
 SYSTEMD_SERVICE="$SYSTEMD_USER_DIR/clipboard-tts.service"
 cat <<EOF > "$SYSTEMD_SERVICE"

@@ -1,1 +1,4 @@
+# Kokoro-82M runs inside ~/.local/share/clipboard-tts/kokoro-venv (Python 3.12):
+kokoro-onnx>=0.6.1
+# Optional cloud fallback (system Python):
 edge-tts>=7.2.0

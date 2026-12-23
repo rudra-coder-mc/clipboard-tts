@@ -1,6 +1,6 @@
 # 🔊 Clipboard Text-to-Speech (TTS) & Voice Reader for Linux
 
-Ultra-natural, high-speed neural AI Text-to-Speech reader and notepad for Linux (**Fedora / Ubuntu / Arch**; KDE Plasma 6 Wayland & X11), powered by **Microsoft Edge Neural Voice Synthesis** (`edge-tts`).
+High-quality text-to-speech reader and notepad for Linux (**Fedora / Ubuntu / Arch**; KDE Plasma 6 Wayland & X11). Speech uses the local **Kokoro-82M FP32** ONNX engine (`kokoro-v1.0.onnx`, default voice `af_heart`) running inside an isolated Python 3.12 environment, so it stays fully offline and immune to OS Python upgrades. Long clipboard readings are chunked by sentence so playback starts in ~1 second. Edge neural voices (if installed) and `espeak-ng` remain fallbacks.
 
 Select or copy any text anywhere (`Ctrl + C`) and simply press **`Super + S`** (or click the bottom taskbar speaker icon). The text is converted to natural human studio speech in ~1 second and played aloud with real-time HUD and pause/resume/stop controls!
 
@@ -8,7 +8,7 @@ Select or copy any text anywhere (`Ctrl + C`) and simply press **`Super + S`** (
 
 ## ✨ Key Features
 
-- 🎙️ **Studio Neural AI Voices**: Powered by Microsoft Edge Neural TTS with crystal clear, lifelike human voices (Default: `en-US-JennyNeural`, with Guy, Sonia, Neerja, Ryan, and more). No API keys or paid accounts needed.
+- 🎙️ **High Quality Local Voice**: Kokoro-82M FP32 (`kokoro-v1.0.onnx`, 311 MB + `voices-v1.0.bin`, 27 MB) runs locally with 27 US & UK English voice presets. Long text is synthesized sentence-by-sentence so playback starts almost immediately.
 - ⌨️ **Instant Shortcut (`Super + S`)**: Press `Super + S` anywhere in any app (browser, code editor, PDF reader, Slack, Discord) to immediately read the copied text aloud.
 - 📌 **KDE Panel / System Tray Widget**: Native Freedesktop StatusNotifierItem in your bottom toolbar:
   - **Click**: Instantly read current clipboard text (or stop playback if already speaking).
@@ -19,11 +19,11 @@ Select or copy any text anywhere (`Ctrl + C`) and simply press **`Super + S`** (
   - Dark mode interface (Catppuccin Mocha theme).
   - Large text box to paste or edit text manually.
   - **Speed & Pitch sliders**: Fine-tune speech rate (-40% to +80%) and pitch (-40Hz to +40Hz).
-  - **Voice selector**: Switch easily between female/male American, British, Indian, and Australian accents.
+  - **Voice selector**: Switch easily between 27 US & UK English Kokoro voices (female & male).
   - **Playback controls**: Play, Pause, Resume, Stop, and Clear.
   - **History Log**: Keeps recent readings for 1-click re-listening.
 - ⚡ **Sub-Millisecond IPC & Direct Kernel Listener**: Dual-trigger system via direct Linux `/dev/input` evdev listener and fast UNIX domain socket IPC (`/tmp/clipboard_tts.sock`).
-- 🚀 **Autostart on Boot / Login**: Managed via persistent systemd user service (`clipboard-tts.service`) and XDG Autostart.
+- 🚀 **Autostart on Boot / Login**: Managed by one persistent systemd user service (`clipboard-tts.service`) to keep a single tray item.
 - 🔍 **KRunner (`Alt + Space`) Search Integration**: Searchable by typing `tts`, `voice`, `speak`, `read aloud`, or `clipboard`.
 - 🛡️ **Offline Fallback**: Automatically falls back to `espeak-ng` if internet is temporarily unavailable.
 
@@ -76,11 +76,12 @@ systemctl --user stop clipboard-tts.service
 
 ```
 clipboard-tts/
-├── tts_app.py            # Core daemon, GUI, neural synthesis engine, HUD, and tray widget
+├── tts_app.py            # Core daemon, GUI, Kokoro client, chunked playback, HUD, and tray widget
+├── kokoro_worker.py      # Persistent Kokoro-82M FP32 worker (Python 3.12 venv)
 ├── speak_clipboard.sh    # Fast UNIX socket IPC trigger (<2ms)
 ├── setup_shortcut.sh     # Registers systemd autostart, KDE shortcut, and desktop icons
-├── install.sh            # Automated installer for system dependencies & setup
-├── requirements.txt      # Python dependencies (edge-tts)
+├── install.sh            # Automated installer for system dependencies, Kokoro venv, & models
+├── requirements.txt      # Python dependency notes (kokoro-onnx, optional edge-tts)
 └── README.md             # Documentation and guide
 ```
 
