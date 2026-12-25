@@ -141,6 +141,14 @@ headerbar.tts-header {
     box-shadow: 0 10px 30px rgba(0, 0, 0, 0.34);
 }
 
+.tts-card-solid {
+    background-color: #121621;
+    background-image: none;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 18px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.34);
+}
+
 .tts-dock {
     background-color: rgba(16, 20, 30, 0.96);
     background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0.0) 60%);
@@ -209,20 +217,22 @@ headerbar.tts-header {
     border: none;
 }
 
-.tts-editor-scroll {
-    background-color: transparent;
+.tts-editor-scroll,
+.tts-editor-scroll viewport {
+    background-color: #121621;
+    background-image: none;
 }
 
 textview.tts-editor {
-    background-color: transparent;
+    background-color: #121621;
+    background-image: none;
     color: #e8edf8;
-    font-size: 13.5px;
-    line-height: 1.5;
+    font-size: 14px;
     caret-color: #63d1ff;
 }
 
 textview.tts-editor text {
-    background-color: transparent;
+    background-color: #121621;
     color: #e8edf8;
 }
 
@@ -233,9 +243,10 @@ textview.tts-editor text selection {
 
 textview.tts-log-text,
 textview.tts-log-text text {
-    background-color: transparent;
+    background-color: #121621;
+    background-image: none;
     color: #d6deee;
-    font-size: 12px;
+    font-size: 13px;
 }
 
 /* Buttons */
@@ -574,9 +585,9 @@ def _format_pitch(pitch):
     return "0 Hz" if p == 0 else f"{p:+d} Hz"
 
 
-def _make_card(padding_h=16, padding_v=14):
+def _make_card(padding_h=16, padding_v=14, solid=False):
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-    box.add_css_class("tts-card")
+    box.add_css_class("tts-card-solid" if solid else "tts-card")
     box.set_margin_start(0)
     box.set_margin_end(0)
     inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -709,7 +720,7 @@ class TTSDashboard:
         left_col.set_vexpand(True)
         body.append(left_col)
 
-        editor_card, editor_inner = _make_card(padding_h=18, padding_v=14)
+        editor_card, editor_inner = _make_card(padding_h=18, padding_v=14, solid=True)
         editor_card.set_vexpand(True)
         editor_inner.set_vexpand(True)
         left_col.append(editor_card)
@@ -744,12 +755,13 @@ class TTSDashboard:
 
         self.text_view = Gtk.TextView()
         self.text_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
-        self.text_view.set_top_margin(6)
-        self.text_view.set_bottom_margin(8)
-        self.text_view.set_left_margin(2)
-        self.text_view.set_right_margin(8)
-        self.text_view.set_pixels_below_lines(3)
-        self.text_view.set_pixels_inside_wrap(2)
+        self.text_view.set_top_margin(10)
+        self.text_view.set_bottom_margin(12)
+        self.text_view.set_left_margin(4)
+        self.text_view.set_right_margin(10)
+        self.text_view.set_pixels_above_lines(2)
+        self.text_view.set_pixels_below_lines(6)
+        self.text_view.set_pixels_inside_wrap(3)
         self.text_view.add_css_class("tts-editor")
         self.text_buf = self.text_view.get_buffer()
         self.text_buf.connect("changed", self._on_editor_changed)
@@ -1197,7 +1209,7 @@ class TTSDashboard:
         if match:
             m_start, m_end = match
             self.text_buf.apply_tag(self.active_tag, m_start, m_end)
-            self.text_view.scroll_to_iter(m_start, 0.18, False, 0.0, 0.25)
+            self.text_view.scroll_to_iter(m_start, 0.22, False, 0.0, 0.28)
 
     def show_window(self):
         self.win.set_visible(True)
@@ -1314,7 +1326,7 @@ class TTSDashboard:
             ("CLEANED (SPOKEN)", (entry or {}).get("clean_text", ""), "#63ebb0"),
             ("ORIGINAL (RAW INPUT)", (entry or {}).get("raw_text", ""), "#8f9bb4"),
         ):
-            card, inner = _make_card(padding_h=14, padding_v=12)
+            card, inner = _make_card(padding_h=14, padding_v=12, solid=True)
             card.set_vexpand(True)
             inner.set_vexpand(True)
             lbl = Gtk.Label(xalign=0)
@@ -1328,10 +1340,17 @@ class TTSDashboard:
             sc = Gtk.ScrolledWindow()
             sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
             sc.set_vexpand(True)
+            sc.add_css_class("tts-editor-scroll")
             tv = Gtk.TextView()
             tv.set_editable(False)
             tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
-            tv.set_pixels_below_lines(2)
+            tv.set_top_margin(6)
+            tv.set_bottom_margin(8)
+            tv.set_left_margin(2)
+            tv.set_right_margin(8)
+            tv.set_pixels_above_lines(2)
+            tv.set_pixels_below_lines(4)
+            tv.set_pixels_inside_wrap(2)
             tv.add_css_class("tts-log-text")
             tv.get_buffer().set_text(body_text)
             sc.set_child(tv)
