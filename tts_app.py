@@ -35,6 +35,13 @@ import tkinter as tk
 from tkinter import ttk
 from tkinter.scrolledtext import ScrolledText
 
+from tts_sanitizer import (
+    DEFAULT_LOG_MAX_MB,
+    SanitizeLogger,
+    clean_for_speech,
+    detect_leftover_artifacts,
+)
+
 # Path configurations
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_DIR = os.path.expanduser("~/.config/clipboard-tts")
@@ -324,6 +331,9 @@ DEFAULT_CONFIG = {
     "rate": 0,       # -40% to +80% (mapped to Kokoro speed 0.6x–1.8x)
     "pitch": 0,      # -40Hz to +40Hz (used only by Edge TTS fallback)
     "show_hud": True,
+    "clean_text": True,          # Clean Markdown, HTML, code blocks, paths & URLs before speaking
+    "enable_debug_log": True,    # Log raw/cleaned text pairs for easy troubleshooting
+    "log_max_mb": DEFAULT_LOG_MAX_MB,  # Max disk ceiling (MB) before auto-pruning oldest logs
     "shortcut": "Super+S",
     "history_limit": 50,
 }
@@ -1326,6 +1336,7 @@ class TTSAppWindow:
         self._ui_ready = False
         self._syncing_ui = False
         self.history = load_history()
+        self.sanitize_logger = SanitizeLogger(max_mb=self.config.get("log_max_mb", DEFAULT_LOG_MAX_MB))
 
         self.player = TTSPlayer(
             on_state_change=self.on_player_state_change,
@@ -1642,7 +1653,41 @@ class TTSAppWindow:
             activebackground=self.surface_color,
             command=self.on_config_change
         )
-        hud_cb.pack(anchor="w", pady=(0, 10))
+        hud_cb.pack(anchor="w", pady=(0, 4))
+
+        # Smart Text Cleaner Checkbox
+        self.clean_var = tk.BooleanVar(value=self.config.get("clean_text", True))
+        clean_cb = tk.Checkbutton(
+            settings_card,
+            text="Clean Markdown, HTML & paths",
+            variable=self.clean_var,
+            bg=self.surface_color,
+            fg="#cdd6f4",
+            selectcolor="#1e1e2e",
+            activebackground=self.surface_color,
+            command=self.on_config_change
+        )
+        clean_cb.pack(anchor="w", pady=(0, 6))
+
+        # Inspect last sanitized reading button
+        debug_row = tk.Frame(settings_card, bg=self.surface_color)
+        debug_row.pack(fill="x", pady=(0, 8))
+        tk.Button(
+            debug_row,
+            text="🔍 Inspect Last Clean",
+            font=("Sans", 8, "bold"),
+            bg="#45475a",
+            fg="#cdd6f4",
+            activebackground="#585b70",
+            relief="flat",
+            padx=8,
+            pady=3,
+            cursor="hand2",
+            command=self.show_last_log_dialog,
+        ).pack(side="left")
+        self.log_stats_lbl = tk.Label(debug_row, text="", font=("Sans", 7), bg=self.surface_color, fg="#6c7086")
+        self.log_stats_lbl.pack(side="right")
+        self._update_log_stats_label()
 
         # History Card
         hist_card = tk.Frame(right_box, bg=self.surface_color, padx=12, pady=8)
@@ -1730,6 +1775,9 @@ class TTSAppWindow:
             self.pitch_scale.set(pitch)
             self.pitch_val_lbl.config(text=f"{pitch:+d}Hz" if pitch != 0 else "0Hz (Normal)")
             self.hud_var.set(bool(cfg.get("show_hud", True)))
+            self.clean_var.set(bool(cfg.get("clean_text", True)))
+            self.sanitize_logger.set_max_mb(cfg.get("log_max_mb", DEFAULT_LOG_MAX_MB))
+            self._update_log_stats_label()
         finally:
             self._syncing_ui = False
 
@@ -1818,9 +1866,11 @@ class TTSAppWindow:
         selected = self.voice_var.get()
         voice_id = VOICE_LABEL_TO_ID.get(selected, normalize_voice(selected))
         show_hud = bool(self.hud_var.get())
+        clean_text = bool(self.clean_var.get())
         with self._config_lock:
             self.config["voice"] = voice_id
             self.config["show_hud"] = show_hud
+            self.config["clean_text"] = clean_text
         self._save_current_config()
         self.player.update_settings(voice=voice_id, notify=True)
 
@@ -1914,20 +1964,119 @@ class TTSAppWindow:
             print("[TTS] Tray clicked -> reading clipboard", flush=True)
             self.read_clipboard()
 
-    def speak_custom_text(self, text):
-        """Load text into editor, save to history, reload config, and speak it."""
-        text = text.strip()
-        if not text:
+    def _update_log_stats_label(self):
+        if not hasattr(self, "log_stats_lbl"):
+            return
+        try:
+            st = self.sanitize_logger.get_stats()
+            self.log_stats_lbl.config(text=f"{st['total_mb']:.1f}/{st['max_mb']:.0f} MB")
+        except Exception:
+            pass
+
+    def show_last_log_dialog(self):
+        """Open a simple inspector window comparing raw input vs cleaned spoken text."""
+        entry = self.sanitize_logger.get_last()
+        stats = self.sanitize_logger.get_stats()
+
+        win = tk.Toplevel(self.root)
+        win.title("Last Cleaned Speech Log")
+        win.geometry("820x560")
+        win.configure(bg=self.bg_color)
+
+        top = tk.Frame(win, bg=self.surface_color, padx=12, pady=8)
+        top.pack(fill="x")
+
+        if entry:
+            rules = entry.get("rules_applied") or {}
+            rules_str = ", ".join(f"{k}: {v}" for k, v in rules.items()) or "none"
+            flagged = entry.get("flagged_artifacts") or []
+            status_text = (
+                f"[{entry.get('timestamp', '')}] source={entry.get('source', '')} | "
+                f"cleaner={'ON' if entry.get('cleaner_enabled') else 'OFF'} | "
+                f"sentences={entry.get('sentences_count', 0)} | "
+                f"logs={stats['total_mb']:.2f}/{stats['max_mb']:.0f} MB"
+            )
+            tk.Label(top, text=status_text, font=("Sans", 9, "bold"), bg=self.surface_color, fg=self.accent_color).pack(anchor="w")
+            tk.Label(top, text=f"Rules: {rules_str}", font=("Sans", 8), bg=self.surface_color, fg="#bac2de", wraplength=760, justify="left").pack(anchor="w", pady=(2, 0))
+            if flagged:
+                flag_preview = "; ".join(f"{a['kind']}: {a['sample']}" for a in flagged[:6])
+                tk.Label(top, text=f"Flagged leftovers ({len(flagged)}): {flag_preview}", font=("Sans", 8, "bold"), bg=self.surface_color, fg=self.yellow_color, wraplength=760, justify="left").pack(anchor="w", pady=(2, 0))
+            else:
+                tk.Label(top, text="Flagged leftovers: none detected", font=("Sans", 8), bg=self.surface_color, fg=self.green_color).pack(anchor="w", pady=(2, 0))
+        else:
+            tk.Label(top, text=f"No reading logs yet. Storage: {stats['total_mb']:.2f}/{stats['max_mb']:.0f} MB", font=("Sans", 9), bg=self.surface_color, fg="#a6adc8").pack(anchor="w")
+
+        btn_row = tk.Frame(top, bg=self.surface_color)
+        btn_row.pack(fill="x", pady=(6, 0))
+
+        def _clear():
+            self.sanitize_logger.clear()
+            self._update_log_stats_label()
+            win.destroy()
+
+        tk.Button(btn_row, text="Clear Logs", font=("Sans", 8), bg="#45475a", fg=self.red_color, relief="flat", padx=8, pady=2, cursor="hand2", command=_clear).pack(side="right")
+
+        panes = tk.Frame(win, bg=self.bg_color, padx=10, pady=10)
+        panes.pack(fill="both", expand=True)
+
+        left = tk.Frame(panes, bg=self.bg_color)
+        left.pack(side="left", fill="both", expand=True, padx=(0, 6))
+        tk.Label(left, text="Cleaned (Spoken)", font=("Sans", 9, "bold"), bg=self.bg_color, fg=self.green_color).pack(anchor="w")
+        clean_box = ScrolledText(left, font=("Sans", 9), bg="#181825", fg="#cdd6f4", wrap="word", relief="flat", bd=6)
+        clean_box.pack(fill="both", expand=True)
+        clean_box.insert("1.0", entry.get("clean_text", "") if entry else "")
+        clean_box.config(state="disabled")
+
+        right = tk.Frame(panes, bg=self.bg_color)
+        right.pack(side="right", fill="both", expand=True, padx=(6, 0))
+        tk.Label(right, text="Original (Raw Input)", font=("Sans", 9, "bold"), bg=self.bg_color, fg="#bac2de").pack(anchor="w")
+        raw_box = ScrolledText(right, font=("Sans", 9), bg="#181825", fg="#a6adc8", wrap="word", relief="flat", bd=6)
+        raw_box.pack(fill="both", expand=True)
+        raw_box.insert("1.0", entry.get("raw_text", "") if entry else "")
+        raw_box.config(state="disabled")
+
+    def speak_custom_text(self, text, source="clipboard"):
+        """Load text into editor, clean for speech, log raw/clean pair, save history, and speak."""
+        raw_text = text.strip()
+        if not raw_text:
             return
 
         cfg = self.reload_config_if_changed()
+        cleaner_enabled = bool(cfg.get("clean_text", True))
+        if cleaner_enabled:
+            spoken_text, rules, flagged = clean_for_speech(raw_text)
+            if not spoken_text.strip():
+                spoken_text = raw_text
+        else:
+            spoken_text = raw_text
+            rules = {}
+            flagged = detect_leftover_artifacts(spoken_text)
+
+        self.sanitize_logger.set_max_mb(cfg.get("log_max_mb", DEFAULT_LOG_MAX_MB))
+        sentences_count = len(split_text_chunks(spoken_text, max_chars=320))
+        if cfg.get("enable_debug_log", True):
+            self.sanitize_logger.record(
+                raw_text=raw_text,
+                clean_text=spoken_text,
+                rules=rules,
+                flagged=flagged,
+                source=source,
+                sentences_count=sentences_count,
+                enabled=cleaner_enabled,
+            )
+            self._update_log_stats_label()
+
+        if cleaner_enabled:
+            applied = ", ".join(f"{k}={v}" for k, v in rules.items() if v) or "no changes"
+            print(f"[TTS Clean] {applied} | flagged={len(flagged)}", flush=True)
+
         self.text_editor.delete("1.0", "end")
-        self.text_editor.insert("1.0", text)
+        self.text_editor.insert("1.0", raw_text)
         self.update_word_count()
-        self._add_to_history(text)
+        self._add_to_history(spoken_text)
 
         self.player.speak(
-            text,
+            spoken_text,
             voice=normalize_voice(cfg.get("voice")),
             rate_percent=cfg.get("rate", 0),
             pitch_hz=cfg.get("pitch", 0),
@@ -1942,7 +2091,7 @@ class TTSAppWindow:
             return
 
         print(f"[TTS] Reading clipboard: {text[:60]}...", flush=True)
-        self.speak_custom_text(text)
+        self.speak_custom_text(text, source="clipboard")
 
     def speak_editor_text(self):
         text = self.text_editor.get("1.0", "end-1c").strip()
@@ -1950,7 +2099,7 @@ class TTSAppWindow:
             self.hud.show_toast("Please type or paste some text first.", icon="ℹ️")
             return
 
-        self.speak_custom_text(text)
+        self.speak_custom_text(text, source="editor")
 
     def clear_editor(self):
         self.text_editor.delete("1.0", "end")
@@ -1980,7 +2129,7 @@ class TTSAppWindow:
             idx = sel[0]
             if 0 <= idx < len(self.history):
                 text = self.history[idx]["text"]
-                self.speak_custom_text(text)
+                self.speak_custom_text(text, source="history")
 
     def clear_history(self):
         self.history = []
@@ -2057,7 +2206,19 @@ class TTSAppWindow:
                         self.root.after(0, _do_reload)
                         conn.sendall(b"OK\n")
                     elif cmd == "STATUS":
-                        conn.sendall((json.dumps(self.player.get_status()) + "\n").encode("utf-8"))
+                        status = self.player.get_status()
+                        status["clean_text"] = bool(self.config.get("clean_text", True))
+                        status["log_stats"] = self.sanitize_logger.get_stats()
+                        conn.sendall((json.dumps(status) + "\n").encode("utf-8"))
+                    elif cmd == "LAST_LOG":
+                        entry = self.sanitize_logger.get_last() or {}
+                        conn.sendall((json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8"))
+                    elif cmd == "LOG_STATS":
+                        conn.sendall((json.dumps(self.sanitize_logger.get_stats()) + "\n").encode("utf-8"))
+                    elif cmd == "CLEAR_LOGS":
+                        removed = self.sanitize_logger.clear()
+                        self.root.after(0, self._update_log_stats_label)
+                        conn.sendall((json.dumps({"cleared": removed}) + "\n").encode("utf-8"))
                     elif cmd == "TOGGLE":
                         self.root.after(0, self.on_tray_click)
                         conn.sendall(b"OK\n")
@@ -2070,7 +2231,7 @@ class TTSAppWindow:
                         parts = data.split(" ", 1)
                         if len(parts) > 1:
                             t = parts[1]
-                            self.root.after(0, lambda text=t: self.speak_custom_text(text))
+                            self.root.after(0, lambda text=t: self.speak_custom_text(text, source="ipc"))
                         conn.sendall(b"OK\n")
                     conn.close()
             except Exception as e:
@@ -2216,6 +2377,36 @@ def main():
             print(resp, flush=True)
             sys.exit(0)
         sys.exit(1)
+    elif "--last-log" in args or "--inspect-last" in args:
+        logger = SanitizeLogger(max_mb=load_config().get("log_max_mb", DEFAULT_LOG_MAX_MB))
+        entry = logger.get_last()
+        if not entry:
+            print("No sanitize logs recorded yet.", flush=True)
+            sys.exit(0)
+        if "--json" in args:
+            print(json.dumps(entry, indent=2, ensure_ascii=False), flush=True)
+        else:
+            stats = logger.get_stats()
+            print(f"Timestamp : {entry.get('timestamp', '')}")
+            print(f"Source    : {entry.get('source', '')} (cleaner={'ON' if entry.get('cleaner_enabled') else 'OFF'})")
+            print(f"Sentences : {entry.get('sentences_count', 0)} | chars: {entry.get('raw_chars', 0)} -> {entry.get('clean_chars', 0)}")
+            print(f"Log Usage : {stats['total_mb']:.3f} MB / {stats['max_mb']:.1f} MB ({stats['usage_pct']:.2f}%) [{stats['file_count']} file(s)]")
+            print(f"Rules     : {json.dumps(entry.get('rules_applied', {}))}")
+            flagged = entry.get("flagged_artifacts") or []
+            print(f"Flagged   : {len(flagged)}" + (f" -> {flagged}" if flagged else " (clean)"))
+            print("\n--- CLEANED (SPOKEN) ---\n" + entry.get("clean_text", ""))
+            print("\n--- ORIGINAL (RAW) ---\n" + entry.get("raw_text", ""))
+        sys.exit(0)
+    elif "--log-stats" in args:
+        logger = SanitizeLogger(max_mb=load_config().get("log_max_mb", DEFAULT_LOG_MAX_MB))
+        print(json.dumps(logger.get_stats(), indent=2), flush=True)
+        sys.exit(0)
+    elif "--clear-logs" in args:
+        logger = SanitizeLogger(max_mb=load_config().get("log_max_mb", DEFAULT_LOG_MAX_MB))
+        removed = logger.clear()
+        send_socket_command("CLEAR_LOGS")
+        print(f"Cleared {removed} log file(s).", flush=True)
+        sys.exit(0)
     elif "--toggle" in args:
         if send_socket_command("TOGGLE"):
             sys.exit(0)

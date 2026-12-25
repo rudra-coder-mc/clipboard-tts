@@ -20,6 +20,8 @@ Select or copy any text anywhere (`Ctrl + C`) and simply press **`Super + S`** (
   - Large text box to paste or edit text manually, with live highlighting of the active sentence.
   - **Speed & Pitch sliders**: Fine-tune speech rate (-40% to +80%) and pitch (-40Hz to +40Hz). Speed and voice changes apply live—current playback adjusts speed instantly via `mpv` IPC, and upcoming sentences regenerate automatically with the latest settings.
   - **Voice selector**: Switch easily between 27 US & UK English Kokoro voices (female & male).
+  - **Speech Cleaner**: Strips Markdown, HTML, decorative symbols, emojis, and raw URL/file-path clutter before speaking (links keep the visible filename/label, code blocks are skipped while plain text blocks are read). Toggle anytime in settings.
+  - **Bounded Debug Log**: Saves raw/cleaned pairs with rule counts and flagged leftovers under `~/.local/share/clipboard-tts/sanitize_logs/` with an automatic **75 MB** ceiling (oldest rotated logs pruned down to 85%).
   - **Playback controls**: Play, Prev, Pause, Resume, Next, Stop, and Clear.
   - **History Log**: Keeps recent readings for 1-click re-listening.
 - ⚡ **Sub-Millisecond IPC & Direct Kernel Listener**: Dual-trigger system via direct Linux `/dev/input` evdev listener and fast UNIX domain socket IPC (`/tmp/clipboard_tts.sock`).
@@ -48,6 +50,8 @@ cd ~/Desktop/clipboard-tts
 | **Previous / Next Sentence** | Click **Prev / Next** on HUD/GUI or run `tts_app.py --prev` / `--next` |
 | **Change Speed Live** | Use HUD **- / +** buttons (or scroll), GUI slider/`-0.1x`/`+0.1x`, or `tts_app.py --speed +10` / `1.5x` |
 | **Reload External Config** | Automatic on next reading/sentence, or run `tts_app.py --reload` |
+| **Inspect Last Cleaned Speech** | Click **Inspect Last Clean** in GUI or run `tts_app.py --last-log` |
+| **Log Storage / Clear Logs** | `tts_app.py --log-stats` / `tts_app.py --clear-logs` |
 | **Check Playback Status** | `tts_app.py --status` |
 | **Stop Playback** | Press **⏹ Stop** on floating HUD, tray widget, or GUI |
 | **Open App & Text Box** | **`Alt + Space`** → Type `tts` → Press Enter |
@@ -81,6 +85,8 @@ systemctl --user stop clipboard-tts.service
 ```
 clipboard-tts/
 ├── tts_app.py            # Core daemon, GUI, Kokoro client, chunked playback, HUD, and tray widget
+├── tts_sanitizer.py      # Speech cleaner (Markdown/HTML/paths/code blocks) & bounded debug logger
+├── hud_overlay.py        # Animated GTK4 LayerShell Dynamic Island floating HUD
 ├── kokoro_worker.py      # Persistent Kokoro-82M FP32 worker (Python 3.12 venv)
 ├── speak_clipboard.sh    # Fast UNIX socket IPC trigger (<2ms)
 ├── setup_shortcut.sh     # Registers systemd autostart, KDE shortcut, and desktop icons
