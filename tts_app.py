@@ -31,9 +31,15 @@ import glob
 import select
 import struct
 import base64
-import tkinter as tk
-from tkinter import ttk
-from tkinter.scrolledtext import ScrolledText
+from gi.repository import GLib
+
+
+def _idle(fn, *args):
+    """Schedule fn(*args) once on the GLib main loop (always returns False)."""
+    def _runner():
+        fn(*args)
+        return False
+    GLib.idle_add(_runner)
 
 from tts_sanitizer import (
     DEFAULT_LOG_MAX_MB,
@@ -1115,15 +1121,15 @@ class TTSSystemTraySNI(dbus.service.Object):
 
     @dbus.service.method("org.kde.StatusNotifierItem", in_signature="ii", out_signature="")
     def Activate(self, x, y):
-        self.app.root.after(0, self.app.on_tray_click)
+        _idle(self.app.on_tray_click)
 
     @dbus.service.method("org.kde.StatusNotifierItem", in_signature="ii", out_signature="")
     def SecondaryActivate(self, x, y):
-        self.app.root.after(0, self.app.show_window)
+        _idle(self.app.show_window)
 
     @dbus.service.method("org.kde.StatusNotifierItem", in_signature="ii", out_signature="")
     def ContextMenu(self, x, y):
-        self.app.root.after(0, self.app.show_window)
+        _idle(self.app.show_window)
 
     @dbus.service.signal("org.kde.StatusNotifierItem")
     def NewIcon(self):
@@ -1176,7 +1182,6 @@ class FloatingHud:
     """
     def __init__(
         self,
-        root,
         on_stop=None,
         on_click=None,
         on_prev=None,
@@ -1184,7 +1189,6 @@ class FloatingHud:
         on_toggle_pause=None,
         on_speed_delta=None,
     ):
-        self.root = root
         self.on_stop = on_stop
         self.on_click = on_click
         self.on_prev = on_prev
@@ -1195,7 +1199,6 @@ class FloatingHud:
         self._lock = threading.Lock()
         self._script = os.path.join(APP_DIR, "hud_overlay.py")
         self._closed = False
-        self._fallback = None
         self._ensure_proc()
         atexit.register(self.shutdown)
 
@@ -1234,19 +1237,19 @@ class FloatingHud:
                     continue
                 ev = msg.get("event")
                 if ev == "stop" and self.on_stop:
-                    self.root.after(0, self.on_stop)
+                    _idle(self.on_stop)
                 elif ev == "click" and self.on_click:
-                    self.root.after(0, self.on_click)
+                    _idle(self.on_click)
                 elif ev == "prev" and self.on_prev:
-                    self.root.after(0, self.on_prev)
+                    _idle(self.on_prev)
                 elif ev == "next" and self.on_next:
-                    self.root.after(0, self.on_next)
+                    _idle(self.on_next)
                 elif ev == "toggle_pause" and self.on_toggle_pause:
-                    self.root.after(0, self.on_toggle_pause)
+                    _idle(self.on_toggle_pause)
                 elif ev == "speed_delta" and self.on_speed_delta:
                     delta = int(msg.get("delta", 0))
                     if delta:
-                        self.root.after(0, lambda d=delta: self.on_speed_delta(d))
+                        _idle(self.on_speed_delta, delta)
         except Exception:
             pass
 
@@ -1310,32 +1313,142 @@ class FloatingHud:
                     pass
 
 
-class TTSAppWindow:
-    """Main Application GUI, daemon server, and system integrations."""
-    def __init__(self, root, start_minimized=False):
-        self.root = root
-        self.root.title("Text-to-Speech & Voice Reader (Neural AI)")
-        self.root.geometry("820x620")
-        self.root.minsize(680, 500)
+class DashboardBridge:
+    """Manages the GTK 4 + Libadwaita dashboard helper subprocess (lazy start, instant reopen)."""
 
-        # Style colors (Catppuccin Mocha modern theme)
-        self.bg_color = "#1e1e2e"
-        self.surface_color = "#313244"
-        self.fg_color = "#cdd6f4"
-        self.accent_color = "#89b4fa"
-        self.green_color = "#a6e3a1"
-        self.red_color = "#f38ba8"
-        self.yellow_color = "#f9e2af"
-        self.root.configure(bg=self.bg_color)
+    def __init__(self, on_event=None):
+        self.on_event = on_event
+        self._proc = None
+        self._lock = threading.Lock()
+        self._script = os.path.join(APP_DIR, "dashboard_ui.py")
+        self._closed = False
+        self._ready = False
+        self._pending_show = False
+        atexit.register(self.shutdown)
 
+    def _is_running(self):
+        return self._proc is not None and self._proc.poll() is None
+
+    def _ensure_proc(self, for_show=False):
+        if self._closed or not os.path.isfile(self._script):
+            return None
+        with self._lock:
+            if self._is_running():
+                return self._proc
+            if not for_show:
+                return None
+            self._ready = False
+            self._pending_show = True
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, self._script],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+                self._proc = proc
+                threading.Thread(target=self._read_events, args=(proc,), daemon=True).start()
+                return proc
+            except Exception as exc:
+                print(f"[TTS UI] Failed to launch GTK4 dashboard: {exc}", flush=True)
+                self._proc = None
+                return None
+
+    def _read_events(self, proc):
+        try:
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except Exception:
+                    continue
+                ev = msg.get("event")
+                if ev == "ready":
+                    with self._lock:
+                        self._ready = True
+                if self.on_event:
+                    _idle(self.on_event, msg)
+        except Exception:
+            pass
+        with self._lock:
+            if self._proc is proc:
+                self._proc = None
+                self._ready = False
+
+    def send(self, payload, ensure_running=False):
+        proc = self._ensure_proc(for_show=ensure_running)
+        if not proc or not proc.stdin:
+            return False
+        data = json.dumps(payload, ensure_ascii=False) + "\n"
+        with self._lock:
+            if self._proc is not proc or proc.poll() is not None:
+                return False
+            try:
+                proc.stdin.write(data)
+                proc.stdin.flush()
+                return True
+            except Exception:
+                self._proc = None
+                self._ready = False
+                return False
+
+    def show(self):
+        with self._lock:
+            running = self._is_running()
+            ready = self._ready
+            if not running:
+                self._pending_show = True
+        if not running:
+            self._ensure_proc(for_show=True)
+            return
+        if ready:
+            self.send({"cmd": "show"})
+        else:
+            with self._lock:
+                self._pending_show = True
+
+    def consume_pending_show(self):
+        with self._lock:
+            val = self._pending_show
+            self._pending_show = False
+            return val
+
+    def shutdown(self):
+        self._closed = True
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            self._ready = False
+        if proc and proc.poll() is None:
+            try:
+                if proc.stdin:
+                    proc.stdin.write('{"cmd":"quit"}\n')
+                    proc.stdin.flush()
+                proc.wait(timeout=0.8)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+
+
+class TTSAppDaemon:
+    """Headless GLib daemon coordinating Kokoro playback, HUD, GTK4 dashboard, tray, and IPC."""
+
+    def __init__(self, loop, start_minimized=False):
+        self.loop = loop
         self._config_lock = threading.Lock()
         self.config = load_config()
         self.config["voice"] = normalize_voice(self.config.get("voice"))
         self.config["rate"] = clamp_rate(self.config.get("rate", 0))
         self._config_mtime = os.path.getmtime(CONFIG_FILE) if os.path.exists(CONFIG_FILE) else 0.0
-        self._ui_ready = False
-        self._syncing_ui = False
         self.history = load_history()
+        self._last_editor_text = ""
+        self._shutting_down = False
         self.sanitize_logger = SanitizeLogger(max_mb=self.config.get("log_max_mb", DEFAULT_LOG_MAX_MB))
 
         self.player = TTSPlayer(
@@ -1349,7 +1462,6 @@ class TTSAppWindow:
             notify=False,
         )
         self.hud = FloatingHud(
-            self.root,
             on_stop=self.player.stop,
             on_click=self.show_window,
             on_prev=self.player.prev_sentence,
@@ -1357,363 +1469,29 @@ class TTSAppWindow:
             on_toggle_pause=self.player.toggle_pause,
             on_speed_delta=self.adjust_speed,
         )
+        self.dashboard = DashboardBridge(on_event=self._on_dashboard_event)
+
         self.tray_sni = None
         self.tray_bus = None
         self.tray_bus_name = None
-        self.tray_glib_loop = None
 
-        self._build_ui()
-        self._ui_ready = True
         self._start_socket_server()
         self._start_evdev_listener()
         self._start_tray_icon()
         self.player.warmup()
 
-        if start_minimized:
-            self.root.withdraw()
-        else:
-            self.root.deiconify()
+        if not start_minimized:
+            self.show_window()
 
-        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         print(f"[TTS Daemon] Initialized successfully with Kokoro voice '{self.config.get('voice')}'", flush=True)
 
-    def _build_ui(self):
-        main = tk.Frame(self.root, bg=self.bg_color)
-        main.pack(fill="both", expand=True, padx=16, pady=14)
-
-        # 1. Header Bar
-        header = tk.Frame(main, bg=self.bg_color)
-        header.pack(fill="x", pady=(0, 10))
-
-        title_lbl = tk.Label(
-            header,
-            text="🔊 Text-to-Speech & Voice Reader",
-            font=("Sans", 16, "bold"),
-            bg=self.bg_color,
-            fg=self.accent_color
-        )
-        title_lbl.pack(side="left")
-
-        self.status_badge = tk.Label(
-            header,
-            text="● Idle",
-            font=("Sans", 10, "bold"),
-            bg="#24273a",
-            fg="#a6adc8",
-            padx=10,
-            pady=4,
-            relief="flat"
-        )
-        self.status_badge.pack(side="left", padx=12)
-
-        shortcut_hint = tk.Label(
-            header,
-            text="Shortcut: Super + S",
-            font=("Sans", 9, "bold"),
-            bg=self.surface_color,
-            fg="#bac2de",
-            padx=10,
-            pady=4,
-            cursor="hand2"
-        )
-        shortcut_hint.pack(side="right")
-        shortcut_hint.bind("<Button-1>", lambda e: self.read_clipboard())
-
-        # 2. Primary Action Bar
-        toolbar = tk.Frame(main, bg=self.surface_color, padx=8, pady=8)
-        toolbar.pack(fill="x", pady=(0, 10))
-
-        self.btn_paste_speak = tk.Button(
-            toolbar,
-            text="📋 Read Copied Text (Paste & Speak)",
-            font=("Sans", 10, "bold"),
-            bg=self.accent_color,
-            fg="#11111b",
-            activebackground="#b4befe",
-            activeforeground="#11111b",
-            relief="flat",
-            padx=14,
-            pady=6,
-            cursor="hand2",
-            command=self.read_clipboard
-        )
-        self.btn_paste_speak.pack(side="left", padx=(0, 8))
-
-        self.btn_speak_text = tk.Button(
-            toolbar,
-            text="▶️ Speak Editor",
-            font=("Sans", 10, "bold"),
-            bg="#45475a",
-            fg="#cdd6f4",
-            activebackground="#585b70",
-            relief="flat",
-            padx=12,
-            pady=6,
-            cursor="hand2",
-            command=self.speak_editor_text
-        )
-        self.btn_speak_text.pack(side="left", padx=(0, 8))
-
-        self.btn_prev = tk.Button(
-            toolbar,
-            text="⏮️ Prev",
-            font=("Sans", 10, "bold"),
-            bg="#45475a",
-            fg="#cdd6f4",
-            activebackground="#585b70",
-            relief="flat",
-            padx=9,
-            pady=6,
-            cursor="hand2",
-            command=self.player.prev_sentence
-        )
-        self.btn_prev.pack(side="left", padx=(0, 6))
-
-        self.btn_pause = tk.Button(
-            toolbar,
-            text="⏸️ Pause",
-            font=("Sans", 10, "bold"),
-            bg="#45475a",
-            fg="#cdd6f4",
-            activebackground="#585b70",
-            relief="flat",
-            padx=10,
-            pady=6,
-            cursor="hand2",
-            command=self.player.toggle_pause
-        )
-        self.btn_pause.pack(side="left", padx=(0, 6))
-
-        self.btn_next = tk.Button(
-            toolbar,
-            text="⏭️ Next",
-            font=("Sans", 10, "bold"),
-            bg="#45475a",
-            fg="#cdd6f4",
-            activebackground="#585b70",
-            relief="flat",
-            padx=9,
-            pady=6,
-            cursor="hand2",
-            command=self.player.next_sentence
-        )
-        self.btn_next.pack(side="left", padx=(0, 6))
-
-        self.btn_stop = tk.Button(
-            toolbar,
-            text="⏹️ Stop",
-            font=("Sans", 10, "bold"),
-            bg="#45475a",
-            fg=self.red_color,
-            activebackground="#585b70",
-            relief="flat",
-            padx=10,
-            pady=6,
-            cursor="hand2",
-            command=self.player.stop
-        )
-        self.btn_stop.pack(side="left", padx=(0, 8))
-
-        btn_clear = tk.Button(
-            toolbar,
-            text="🧹 Clear",
-            font=("Sans", 10),
-            bg="#45475a",
-            fg="#a6adc8",
-            relief="flat",
-            padx=10,
-            pady=6,
-            cursor="hand2",
-            command=self.clear_editor
-        )
-        btn_clear.pack(side="right")
-
-        # 3. Main Split View: Text Editor & Settings/History
-        content_frame = tk.Frame(main, bg=self.bg_color)
-        content_frame.pack(fill="both", expand=True)
-
-        # Left Column: Scrolled Text Box
-        left_box = tk.Frame(content_frame, bg=self.bg_color)
-        left_box.pack(side="left", fill="both", expand=True, padx=(0, 10))
-
-        editor_lbl = tk.Label(left_box, text="Text Box (Type or paste text to speak):", font=("Sans", 9, "bold"), bg=self.bg_color, fg="#a6adc8")
-        editor_lbl.pack(anchor="w", pady=(0, 4))
-
-        self.text_editor = ScrolledText(
-            left_box,
-            font=("Sans", 11),
-            bg="#181825",
-            fg="#cdd6f4",
-            insertbackground="#89b4fa",
-            selectbackground="#45475a",
-            selectforeground="#cdd6f4",
-            wrap="word",
-            relief="flat",
-            bd=8
-        )
-        self.text_editor.tag_configure("active_sentence", background="#2f334d", foreground="#f5e0dc")
-        self.text_editor.pack(fill="both", expand=True)
-        self.text_editor.bind("<KeyRelease>", self.update_word_count)
-
-        info_row = tk.Frame(left_box, bg=self.bg_color)
-        info_row.pack(fill="x", pady=(4, 0))
-        self.info_lbl = tk.Label(info_row, text="0 words | 0 characters", font=("Sans", 9), bg=self.bg_color, fg="#6c7086")
-        self.info_lbl.pack(side="left")
-        self.sentence_lbl = tk.Label(info_row, text="", font=("Sans", 9, "bold"), bg=self.bg_color, fg=self.accent_color)
-        self.sentence_lbl.pack(side="right")
-
-        # Right Column: Voice Controls & History
-        right_box = tk.Frame(content_frame, bg=self.surface_color, width=280)
-        right_box.pack(side="right", fill="y")
-        right_box.pack_propagate(False)
-
-        # Settings Card
-        settings_card = tk.Frame(right_box, bg=self.surface_color, padx=12, pady=10)
-        settings_card.pack(fill="x")
-
-        tk.Label(settings_card, text="🎙️ Kokoro Voice (FP32 Offline)", font=("Sans", 10, "bold"), bg=self.surface_color, fg=self.accent_color).pack(anchor="w", pady=(0, 6))
-
-        initial_voice = normalize_voice(self.config.get("voice"))
-        self.voice_var = tk.StringVar(value=VOICES[initial_voice])
-        voice_dropdown_values = list(VOICES.values())
-        self.voice_cb = ttk.Combobox(settings_card, textvariable=self.voice_var, values=voice_dropdown_values, state="readonly", font=("Sans", 9))
-        self.voice_cb.pack(fill="x", pady=(0, 12))
-        self.voice_cb.bind("<<ComboboxSelected>>", self.on_config_change)
-
-        # Speed / Rate Slider + quick step buttons
-        tk.Label(settings_card, text="⚡ Speech Speed / Rate", font=("Sans", 9, "bold"), bg=self.surface_color, fg="#cdd6f4").pack(anchor="w")
-        rate_header = tk.Frame(settings_card, bg=self.surface_color)
-        rate_header.pack(fill="x", pady=(0, 2))
-        init_rate = self.config.get("rate", 0)
-        init_speed = rate_to_speed(init_rate)
-        self.rate_val_lbl = tk.Label(rate_header, text=f"{init_rate:+d}% ({init_speed:.2f}x)", font=("Sans", 8), bg=self.surface_color, fg="#a6adc8")
-        self.rate_val_lbl.pack(side="left")
-
-        for step_lbl, step_delta in (("+0.1x", 10), ("-0.1x", -10)):
-            tk.Button(
-                rate_header,
-                text=step_lbl,
-                font=("Sans", 7, "bold"),
-                bg="#45475a",
-                fg="#cdd6f4",
-                activebackground="#585b70",
-                relief="flat",
-                padx=5,
-                pady=0,
-                cursor="hand2",
-                command=lambda d=step_delta: self.adjust_speed(d),
-            ).pack(side="right", padx=(3, 0))
-
-        self.rate_scale = tk.Scale(
-            settings_card,
-            from_=-40,
-            to=80,
-            orient="horizontal",
-            resolution=5,
-            bg=self.surface_color,
-            fg="#cdd6f4",
-            troughcolor="#1e1e2e",
-            highlightthickness=0,
-            showvalue=0,
-            command=self.on_rate_change
-        )
-        self.rate_scale.set(init_rate)
-        self.rate_scale.pack(fill="x", pady=(0, 12))
-
-        # Pitch Slider
-        tk.Label(settings_card, text="🎵 Voice Pitch (fallback only)", font=("Sans", 9, "bold"), bg=self.surface_color, fg="#cdd6f4").pack(anchor="w")
-        self.pitch_val_lbl = tk.Label(settings_card, text=f"{self.config.get('pitch', 0):+d}Hz", font=("Sans", 8), bg=self.surface_color, fg="#a6adc8")
-        self.pitch_val_lbl.pack(anchor="w", pady=(0, 2))
-
-        self.pitch_scale = tk.Scale(
-            settings_card,
-            from_=-40,
-            to=40,
-            orient="horizontal",
-            resolution=5,
-            bg=self.surface_color,
-            fg="#cdd6f4",
-            troughcolor="#1e1e2e",
-            highlightthickness=0,
-            showvalue=0,
-            command=self.on_pitch_change
-        )
-        self.pitch_scale.set(self.config.get("pitch", 0))
-        self.pitch_scale.pack(fill="x", pady=(0, 12))
-
-        # Floating HUD Checkbox
-        self.hud_var = tk.BooleanVar(value=self.config.get("show_hud", True))
-        hud_cb = tk.Checkbutton(
-            settings_card,
-            text="Show floating HUD when speaking",
-            variable=self.hud_var,
-            bg=self.surface_color,
-            fg="#cdd6f4",
-            selectcolor="#1e1e2e",
-            activebackground=self.surface_color,
-            command=self.on_config_change
-        )
-        hud_cb.pack(anchor="w", pady=(0, 4))
-
-        # Smart Text Cleaner Checkbox
-        self.clean_var = tk.BooleanVar(value=self.config.get("clean_text", True))
-        clean_cb = tk.Checkbutton(
-            settings_card,
-            text="Clean Markdown, HTML & paths",
-            variable=self.clean_var,
-            bg=self.surface_color,
-            fg="#cdd6f4",
-            selectcolor="#1e1e2e",
-            activebackground=self.surface_color,
-            command=self.on_config_change
-        )
-        clean_cb.pack(anchor="w", pady=(0, 6))
-
-        # Inspect last sanitized reading button
-        debug_row = tk.Frame(settings_card, bg=self.surface_color)
-        debug_row.pack(fill="x", pady=(0, 8))
-        tk.Button(
-            debug_row,
-            text="🔍 Inspect Last Clean",
-            font=("Sans", 8, "bold"),
-            bg="#45475a",
-            fg="#cdd6f4",
-            activebackground="#585b70",
-            relief="flat",
-            padx=8,
-            pady=3,
-            cursor="hand2",
-            command=self.show_last_log_dialog,
-        ).pack(side="left")
-        self.log_stats_lbl = tk.Label(debug_row, text="", font=("Sans", 7), bg=self.surface_color, fg="#6c7086")
-        self.log_stats_lbl.pack(side="right")
-        self._update_log_stats_label()
-
-        # History Card
-        hist_card = tk.Frame(right_box, bg=self.surface_color, padx=12, pady=8)
-        hist_card.pack(fill="both", expand=True)
-
-        hist_header = tk.Frame(hist_card, bg=self.surface_color)
-        hist_header.pack(fill="x", pady=(0, 4))
-        tk.Label(hist_header, text="🕒 Recent Readings", font=("Sans", 9, "bold"), bg=self.surface_color, fg="#a6adc8").pack(side="left")
-
-        btn_clear_hist = tk.Label(hist_header, text="Clear", font=("Sans", 8), bg=self.surface_color, fg="#6c7086", cursor="hand2")
-        btn_clear_hist.pack(side="right")
-        btn_clear_hist.bind("<Button-1>", lambda e: self.clear_history())
-
-        self.hist_listbox = tk.Listbox(
-            hist_card,
-            font=("Sans", 8),
-            bg="#181825",
-            fg="#cdd6f4",
-            selectbackground="#45475a",
-            selectforeground="#89b4fa",
-            relief="flat",
-            bd=4
-        )
-        self.hist_listbox.pack(fill="both", expand=True)
-        self.hist_listbox.bind("<Double-Button-1>", self.load_history_item)
-        self._refresh_history_ui()
+    def shutdown(self):
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        self.dashboard.shutdown()
+        self.hud.shutdown()
+        self.player.shutdown()
 
     def _save_current_config(self):
         with self._config_lock:
@@ -1748,46 +1526,24 @@ class TTSAppWindow:
             self._config_mtime = mtime
 
         if fresh != old_snapshot:
+            self.sanitize_logger.set_max_mb(fresh.get("log_max_mb", DEFAULT_LOG_MAX_MB))
             print(
                 f"[TTS] Reloaded config.json: voice='{fresh['voice']}', "
                 f"rate={fresh['rate']:+d}%, pitch={fresh['pitch']:+d}Hz",
                 flush=True,
             )
-            if self._ui_ready:
-                self.root.after(0, self._sync_ui_from_config)
+            self.dashboard.send({"cmd": "config", "config": fresh})
+            self.dashboard.send({"cmd": "log_stats", "log_stats": self.sanitize_logger.get_stats()})
         return fresh
-
-    def _sync_ui_from_config(self):
-        if not self._ui_ready:
-            return
-        with self._config_lock:
-            cfg = self.config.copy()
-        self._syncing_ui = True
-        try:
-            voice_id = normalize_voice(cfg.get("voice"))
-            if voice_id in VOICES:
-                self.voice_var.set(VOICES[voice_id])
-            rate = clamp_rate(cfg.get("rate", 0))
-            speed = rate_to_speed(rate)
-            self.rate_scale.set(rate)
-            self.rate_val_lbl.config(text=f"{rate:+d}% ({speed:.2f}x)" if rate != 0 else "0% (1.00x)")
-            pitch = max(-40, min(40, int(cfg.get("pitch", 0))))
-            self.pitch_scale.set(pitch)
-            self.pitch_val_lbl.config(text=f"{pitch:+d}Hz" if pitch != 0 else "0Hz (Normal)")
-            self.hud_var.set(bool(cfg.get("show_hud", True)))
-            self.clean_var.set(bool(cfg.get("clean_text", True)))
-            self.sanitize_logger.set_max_mb(cfg.get("log_max_mb", DEFAULT_LOG_MAX_MB))
-            self._update_log_stats_label()
-        finally:
-            self._syncing_ui = False
 
     def adjust_speed(self, delta_percent):
         with self._config_lock:
             cur_rate = self.config.get("rate", 0)
             new_rate = clamp_rate(cur_rate + int(delta_percent))
             self.config["rate"] = new_rate
+            cfg_copy = self.config.copy()
         self._save_current_config()
-        self._sync_ui_from_config()
+        self.dashboard.send({"cmd": "config", "config": cfg_copy})
         self.player.update_settings(rate=new_rate, notify=True)
         return new_rate
 
@@ -1813,66 +1569,87 @@ class TTSAppWindow:
             return None
         with self._config_lock:
             self.config["rate"] = new_rate
+            cfg_copy = self.config.copy()
         self._save_current_config()
-        self._sync_ui_from_config()
+        self.dashboard.send({"cmd": "config", "config": cfg_copy})
         self.player.update_settings(rate=new_rate, notify=True)
         return new_rate
 
-    def _highlight_active_sentence(self, sentence, active):
-        self.text_editor.tag_remove("active_sentence", "1.0", "end")
-        if not active or not sentence:
-            return
-        snippet = sentence.strip()
-        if not snippet:
-            return
-        pos = self.text_editor.search(snippet, "1.0", stopindex="end")
-        if pos:
-            end_pos = f"{pos}+{len(snippet)}c"
-            self.text_editor.tag_add("active_sentence", pos, end_pos)
-            self.text_editor.see(pos)
-
-    def update_word_count(self, event=None):
-        content = self.text_editor.get("1.0", "end-1c").strip()
-        words = len(content.split()) if content else 0
-        chars = len(content)
-        self.info_lbl.config(text=f"{words} words | {chars} characters")
-
-    def on_rate_change(self, val):
-        v = clamp_rate(val)
-        speed = rate_to_speed(v)
-        label = f"{v:+d}% ({speed:.2f}x)" if v != 0 else "0% (1.00x)"
-        self.rate_val_lbl.config(text=label)
-        if not self._ui_ready or self._syncing_ui:
-            return
-        with self._config_lock:
-            self.config["rate"] = v
-        self._save_current_config()
-        self.player.update_settings(rate=v, notify=True)
-
-    def on_pitch_change(self, val):
-        v = max(-40, min(40, int(float(val))))
-        label = f"{v:+d}Hz" if v != 0 else "0Hz (Normal)"
-        self.pitch_val_lbl.config(text=label)
-        if not self._ui_ready or self._syncing_ui:
-            return
-        with self._config_lock:
-            self.config["pitch"] = v
-        self._save_current_config()
-        self.player.update_settings(pitch=v, notify=True)
-
-    def on_config_change(self, event=None):
-        if not self._ui_ready or self._syncing_ui:
-            return
-        selected = self.voice_var.get()
-        voice_id = VOICE_LABEL_TO_ID.get(selected, normalize_voice(selected))
-        show_hud = bool(self.hud_var.get())
-        clean_text = bool(self.clean_var.get())
-        with self._config_lock:
-            self.config["voice"] = voice_id
-            self.config["show_hud"] = show_hud
-            self.config["clean_text"] = clean_text
-        self._save_current_config()
-        self.player.update_settings(voice=voice_id, notify=True)
+    def _on_dashboard_event(self, msg):
+        ev = msg.get("event")
+        if ev == "ready":
+            with self._config_lock:
+                cfg = self.config.copy()
+            self.dashboard.send({
+                "cmd": "init",
+                "voices": [{"id": vid, "label": label} for vid, label in VOICES.items()],
+                "config": cfg,
+                "history": self.history,
+                "log_stats": self.sanitize_logger.get_stats(),
+                "status": self.player.get_status(),
+            })
+            if self._last_editor_text:
+                self.dashboard.send({"cmd": "editor_text", "text": self._last_editor_text})
+            if self.dashboard.consume_pending_show():
+                self.dashboard.send({"cmd": "show"})
+        elif ev == "read_clipboard":
+            self.read_clipboard()
+        elif ev == "speak_text":
+            text = (msg.get("text") or "").strip()
+            if text:
+                self.speak_custom_text(text, source="editor")
+            else:
+                self.hud.show_toast("Please type or paste some text first.", icon="ℹ️")
+        elif ev == "speak_history":
+            idx = msg.get("index", -1)
+            if isinstance(idx, int) and 0 <= idx < len(self.history):
+                self.speak_custom_text(self.history[idx]["text"], source="history")
+        elif ev == "clear_history":
+            self.clear_history()
+        elif ev == "prev":
+            self.player.prev_sentence()
+        elif ev == "next":
+            self.player.next_sentence()
+        elif ev == "toggle_pause":
+            self.player.toggle_pause()
+        elif ev == "stop":
+            self.player.stop()
+        elif ev == "speed_delta":
+            delta = int(msg.get("delta", 0))
+            if delta:
+                self.adjust_speed(delta)
+        elif ev == "set_config":
+            update_kwargs = {}
+            with self._config_lock:
+                if "voice" in msg:
+                    v = normalize_voice(msg["voice"])
+                    self.config["voice"] = v
+                    update_kwargs["voice"] = v
+                if "rate" in msg:
+                    r = clamp_rate(msg["rate"])
+                    self.config["rate"] = r
+                    update_kwargs["rate"] = r
+                if "pitch" in msg:
+                    p = max(-40, min(40, int(msg["pitch"])))
+                    self.config["pitch"] = p
+                    update_kwargs["pitch"] = p
+                if "show_hud" in msg:
+                    self.config["show_hud"] = bool(msg["show_hud"])
+                if "clean_text" in msg:
+                    self.config["clean_text"] = bool(msg["clean_text"])
+            self._save_current_config()
+            if update_kwargs:
+                self.player.update_settings(notify=True, **update_kwargs)
+        elif ev == "request_last_log":
+            self.dashboard.send({
+                "cmd": "last_log_data",
+                "entry": self.sanitize_logger.get_last(),
+                "stats": self.sanitize_logger.get_stats(),
+            })
+        elif ev == "clear_logs":
+            self.sanitize_logger.clear()
+            self.dashboard.send({"cmd": "log_stats", "log_stats": self.sanitize_logger.get_stats()})
+        return False
 
     def on_player_state_change(self, state, extra_info=""):
         def update():
@@ -1886,35 +1663,16 @@ class TTSAppWindow:
             rate = status["rate"]
             show_hud = self.config.get("show_hud", True)
 
-            if total > 0 and cur_state in (
-                TTSPlayer.STATE_PLAYING, TTSPlayer.STATE_SYNTHESIZING, TTSPlayer.STATE_PAUSED
-            ):
-                self.sentence_lbl.config(text=f"Sentence {idx + 1} / {total}")
-                self._highlight_active_sentence(sentence, True)
-            else:
-                self.sentence_lbl.config(text="")
-                self._highlight_active_sentence("", False)
+            self.dashboard.send({"cmd": "status", "status": status})
 
-            if cur_state == TTSPlayer.STATE_PLAYING:
-                self.status_badge.config(text="● Speaking...", fg=self.green_color, bg="#1c3024")
-                self.btn_pause.config(text="⏸️ Pause")
-                if show_hud:
-                    self.hud.show(sentence, cur_state, index=idx, total=total, speed=speed, rate=rate)
-            elif cur_state == TTSPlayer.STATE_SYNTHESIZING:
-                self.status_badge.config(text="⚡ Synthesizing...", fg=self.yellow_color, bg="#332a18")
-                if show_hud:
-                    self.hud.show(sentence, cur_state, index=idx, total=total, speed=speed, rate=rate)
-            elif cur_state == TTSPlayer.STATE_PAUSED:
-                self.status_badge.config(text="⏸️ Paused", fg="#fab387", bg="#33251a")
-                self.btn_pause.config(text="▶️ Resume")
+            if cur_state in (TTSPlayer.STATE_PLAYING, TTSPlayer.STATE_SYNTHESIZING, TTSPlayer.STATE_PAUSED):
                 if show_hud:
                     self.hud.show(sentence, cur_state, index=idx, total=total, speed=speed, rate=rate)
             else:
-                self.status_badge.config(text="● Idle", fg="#a6adc8", bg="#24273a")
-                self.btn_pause.config(text="⏸️ Pause")
                 self.hud.hide()
+            return False
 
-        self.root.after(0, update)
+        GLib.idle_add(update)
 
     def _update_tray(self):
         if self.tray_sni:
@@ -1927,33 +1685,24 @@ class TTSAppWindow:
                 pass
 
     def _start_tray_icon(self):
-        """Register Freedesktop StatusNotifierItem for KDE Plasma bottom taskbar."""
-        def tray_worker():
-            try:
-                from gi.repository import GLib
+        """Register Freedesktop StatusNotifierItem on the shared GLib main loop."""
+        try:
+            dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+            bus = dbus.SessionBus()
+            service_name = f"org.kde.StatusNotifierItem-{os.getpid()}-2"
+            bus_name = dbus.service.BusName(service_name, bus)
+            sni = TTSSystemTraySNI(bus, self)
 
-                dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
-                bus = dbus.SessionBus()
-                service_name = f"org.kde.StatusNotifierItem-{os.getpid()}-2"
-                bus_name = dbus.service.BusName(service_name, bus)
-                sni = TTSSystemTraySNI(bus, self)
+            self.tray_bus = bus
+            self.tray_bus_name = bus_name
+            self.tray_sni = sni
 
-                self.tray_bus = bus
-                self.tray_bus_name = bus_name
-                self.tray_sni = sni
-
-                watcher = bus.get_object("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher")
-                watcher_iface = dbus.Interface(watcher, "org.kde.StatusNotifierWatcher")
-                watcher_iface.RegisterStatusNotifierItem(service_name)
-                print(f"[TTS Tray] Registered {service_name} with KDE StatusNotifierWatcher", flush=True)
-
-                loop = GLib.MainLoop()
-                self.tray_glib_loop = loop
-                loop.run()
-            except Exception as e:
-                print(f"[TTS Tray] Registration error: {e}", flush=True)
-
-        threading.Thread(target=tray_worker, daemon=True).start()
+            watcher = bus.get_object("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher")
+            watcher_iface = dbus.Interface(watcher, "org.kde.StatusNotifierWatcher")
+            watcher_iface.RegisterStatusNotifierItem(service_name)
+            print(f"[TTS Tray] Registered {service_name} with KDE StatusNotifierWatcher", flush=True)
+        except Exception as e:
+            print(f"[TTS Tray] Registration error: {e}", flush=True)
 
     def on_tray_click(self):
         """Action when user clicks the bottom panel widget."""
@@ -1964,79 +1713,8 @@ class TTSAppWindow:
             print("[TTS] Tray clicked -> reading clipboard", flush=True)
             self.read_clipboard()
 
-    def _update_log_stats_label(self):
-        if not hasattr(self, "log_stats_lbl"):
-            return
-        try:
-            st = self.sanitize_logger.get_stats()
-            self.log_stats_lbl.config(text=f"{st['total_mb']:.1f}/{st['max_mb']:.0f} MB")
-        except Exception:
-            pass
-
-    def show_last_log_dialog(self):
-        """Open a simple inspector window comparing raw input vs cleaned spoken text."""
-        entry = self.sanitize_logger.get_last()
-        stats = self.sanitize_logger.get_stats()
-
-        win = tk.Toplevel(self.root)
-        win.title("Last Cleaned Speech Log")
-        win.geometry("820x560")
-        win.configure(bg=self.bg_color)
-
-        top = tk.Frame(win, bg=self.surface_color, padx=12, pady=8)
-        top.pack(fill="x")
-
-        if entry:
-            rules = entry.get("rules_applied") or {}
-            rules_str = ", ".join(f"{k}: {v}" for k, v in rules.items()) or "none"
-            flagged = entry.get("flagged_artifacts") or []
-            status_text = (
-                f"[{entry.get('timestamp', '')}] source={entry.get('source', '')} | "
-                f"cleaner={'ON' if entry.get('cleaner_enabled') else 'OFF'} | "
-                f"sentences={entry.get('sentences_count', 0)} | "
-                f"logs={stats['total_mb']:.2f}/{stats['max_mb']:.0f} MB"
-            )
-            tk.Label(top, text=status_text, font=("Sans", 9, "bold"), bg=self.surface_color, fg=self.accent_color).pack(anchor="w")
-            tk.Label(top, text=f"Rules: {rules_str}", font=("Sans", 8), bg=self.surface_color, fg="#bac2de", wraplength=760, justify="left").pack(anchor="w", pady=(2, 0))
-            if flagged:
-                flag_preview = "; ".join(f"{a['kind']}: {a['sample']}" for a in flagged[:6])
-                tk.Label(top, text=f"Flagged leftovers ({len(flagged)}): {flag_preview}", font=("Sans", 8, "bold"), bg=self.surface_color, fg=self.yellow_color, wraplength=760, justify="left").pack(anchor="w", pady=(2, 0))
-            else:
-                tk.Label(top, text="Flagged leftovers: none detected", font=("Sans", 8), bg=self.surface_color, fg=self.green_color).pack(anchor="w", pady=(2, 0))
-        else:
-            tk.Label(top, text=f"No reading logs yet. Storage: {stats['total_mb']:.2f}/{stats['max_mb']:.0f} MB", font=("Sans", 9), bg=self.surface_color, fg="#a6adc8").pack(anchor="w")
-
-        btn_row = tk.Frame(top, bg=self.surface_color)
-        btn_row.pack(fill="x", pady=(6, 0))
-
-        def _clear():
-            self.sanitize_logger.clear()
-            self._update_log_stats_label()
-            win.destroy()
-
-        tk.Button(btn_row, text="Clear Logs", font=("Sans", 8), bg="#45475a", fg=self.red_color, relief="flat", padx=8, pady=2, cursor="hand2", command=_clear).pack(side="right")
-
-        panes = tk.Frame(win, bg=self.bg_color, padx=10, pady=10)
-        panes.pack(fill="both", expand=True)
-
-        left = tk.Frame(panes, bg=self.bg_color)
-        left.pack(side="left", fill="both", expand=True, padx=(0, 6))
-        tk.Label(left, text="Cleaned (Spoken)", font=("Sans", 9, "bold"), bg=self.bg_color, fg=self.green_color).pack(anchor="w")
-        clean_box = ScrolledText(left, font=("Sans", 9), bg="#181825", fg="#cdd6f4", wrap="word", relief="flat", bd=6)
-        clean_box.pack(fill="both", expand=True)
-        clean_box.insert("1.0", entry.get("clean_text", "") if entry else "")
-        clean_box.config(state="disabled")
-
-        right = tk.Frame(panes, bg=self.bg_color)
-        right.pack(side="right", fill="both", expand=True, padx=(6, 0))
-        tk.Label(right, text="Original (Raw Input)", font=("Sans", 9, "bold"), bg=self.bg_color, fg="#bac2de").pack(anchor="w")
-        raw_box = ScrolledText(right, font=("Sans", 9), bg="#181825", fg="#a6adc8", wrap="word", relief="flat", bd=6)
-        raw_box.pack(fill="both", expand=True)
-        raw_box.insert("1.0", entry.get("raw_text", "") if entry else "")
-        raw_box.config(state="disabled")
-
     def speak_custom_text(self, text, source="clipboard"):
-        """Load text into editor, clean for speech, log raw/clean pair, save history, and speak."""
+        """Clean text for speech, log raw/clean pair, save history, update UI, and speak."""
         raw_text = text.strip()
         if not raw_text:
             return
@@ -2064,15 +1742,14 @@ class TTSAppWindow:
                 sentences_count=sentences_count,
                 enabled=cleaner_enabled,
             )
-            self._update_log_stats_label()
+            self.dashboard.send({"cmd": "log_stats", "log_stats": self.sanitize_logger.get_stats()})
 
         if cleaner_enabled:
             applied = ", ".join(f"{k}={v}" for k, v in rules.items() if v) or "no changes"
             print(f"[TTS Clean] {applied} | flagged={len(flagged)}", flush=True)
 
-        self.text_editor.delete("1.0", "end")
-        self.text_editor.insert("1.0", raw_text)
-        self.update_word_count()
+        self._last_editor_text = raw_text
+        self.dashboard.send({"cmd": "editor_text", "text": raw_text})
         self._add_to_history(spoken_text)
 
         self.player.speak(
@@ -2083,7 +1760,7 @@ class TTSAppWindow:
         )
 
     def read_clipboard(self):
-        """Read current text from clipboard, update text box, and speak."""
+        """Read current text from clipboard and speak."""
         text = get_clipboard_text()
         if not text:
             print("[TTS] Clipboard is empty!", flush=True)
@@ -2093,18 +1770,6 @@ class TTSAppWindow:
         print(f"[TTS] Reading clipboard: {text[:60]}...", flush=True)
         self.speak_custom_text(text, source="clipboard")
 
-    def speak_editor_text(self):
-        text = self.text_editor.get("1.0", "end-1c").strip()
-        if not text:
-            self.hud.show_toast("Please type or paste some text first.", icon="ℹ️")
-            return
-
-        self.speak_custom_text(text, source="editor")
-
-    def clear_editor(self):
-        self.text_editor.delete("1.0", "end")
-        self.update_word_count()
-
     def _add_to_history(self, text):
         entry = {
             "time": time.strftime("%H:%M:%S"),
@@ -2113,38 +1778,15 @@ class TTSAppWindow:
         self.history.insert(0, entry)
         self.history = self.history[:50]
         save_history(self.history)
-        self._refresh_history_ui()
-
-    def _refresh_history_ui(self):
-        self.hist_listbox.delete(0, "end")
-        for item in self.history:
-            preview = item["text"].replace("\n", " ").strip()
-            if len(preview) > 30:
-                preview = preview[:28] + ".."
-            self.hist_listbox.insert("end", f"[{item.get('time', '')}] {preview}")
-
-    def load_history_item(self, event=None):
-        sel = self.hist_listbox.curselection()
-        if sel:
-            idx = sel[0]
-            if 0 <= idx < len(self.history):
-                text = self.history[idx]["text"]
-                self.speak_custom_text(text, source="history")
+        self.dashboard.send({"cmd": "history", "history": self.history})
 
     def clear_history(self):
         self.history = []
         save_history([])
-        self._refresh_history_ui()
+        self.dashboard.send({"cmd": "history", "history": self.history})
 
     def show_window(self):
-        self.root.deiconify()
-        self.root.lift()
-        self.root.attributes("-topmost", True)
-        self.root.after_idle(lambda: self.root.attributes("-topmost", False))
-        self.root.focus_force()
-
-    def on_close(self):
-        self.root.withdraw()
+        self.dashboard.show()
 
     def _start_socket_server(self):
         """UNIX domain socket for sub-millisecond IPC commands."""
@@ -2165,34 +1807,34 @@ class TTSAppWindow:
                     data = conn.recv(65536).decode("utf-8", errors="ignore").strip()
                     cmd = data.split(" ", 1)[0]
                     if cmd == "SPEAK":
-                        self.root.after(0, self.read_clipboard)
+                        _idle(self.read_clipboard)
                         conn.sendall(b"OK\n")
                     elif cmd == "SPEAK_B64":
                         parts = data.split(" ", 1)
                         if len(parts) > 1:
                             try:
                                 raw_text = base64.b64decode(parts[1]).decode("utf-8", errors="ignore")
-                                self.root.after(0, lambda t=raw_text: self.speak_custom_text(t))
+                                _idle(self.speak_custom_text, raw_text, "clipboard")
                             except Exception as ex:
                                 print(f"[TTS] Decode error: {ex}", flush=True)
                         conn.sendall(b"OK\n")
                     elif cmd == "STOP":
-                        self.root.after(0, self.player.stop)
+                        _idle(self.player.stop)
                         conn.sendall(b"OK\n")
                     elif cmd == "PAUSE":
-                        self.root.after(0, self.player.toggle_pause)
+                        _idle(self.player.toggle_pause)
                         conn.sendall(b"OK\n")
                     elif cmd == "NEXT":
-                        self.root.after(0, self.player.next_sentence)
+                        _idle(self.player.next_sentence)
                         conn.sendall(b"OK\n")
                     elif cmd == "PREV":
-                        self.root.after(0, self.player.prev_sentence)
+                        _idle(self.player.prev_sentence)
                         conn.sendall(b"OK\n")
                     elif cmd == "SPEED":
                         parts = data.split(" ", 1)
                         if len(parts) > 1:
                             spec = parts[1].strip()
-                            self.root.after(0, lambda sp=spec: self.set_speed_spec(sp))
+                            _idle(self.set_speed_spec, spec)
                         conn.sendall(b"OK\n")
                     elif cmd == "RELOAD":
                         def _do_reload():
@@ -2203,7 +1845,7 @@ class TTSAppWindow:
                                 pitch=cfg.get("pitch"),
                                 notify=True,
                             )
-                        self.root.after(0, _do_reload)
+                        _idle(_do_reload)
                         conn.sendall(b"OK\n")
                     elif cmd == "STATUS":
                         status = self.player.get_status()
@@ -2217,13 +1859,13 @@ class TTSAppWindow:
                         conn.sendall((json.dumps(self.sanitize_logger.get_stats()) + "\n").encode("utf-8"))
                     elif cmd == "CLEAR_LOGS":
                         removed = self.sanitize_logger.clear()
-                        self.root.after(0, self._update_log_stats_label)
+                        self.dashboard.send({"cmd": "log_stats", "log_stats": self.sanitize_logger.get_stats()})
                         conn.sendall((json.dumps({"cleared": removed}) + "\n").encode("utf-8"))
                     elif cmd == "TOGGLE":
-                        self.root.after(0, self.on_tray_click)
+                        _idle(self.on_tray_click)
                         conn.sendall(b"OK\n")
                     elif cmd == "SHOW":
-                        self.root.after(0, self.show_window)
+                        _idle(self.show_window)
                         conn.sendall(b"OK\n")
                     elif cmd == "PING":
                         conn.sendall(b"PONG\n")
@@ -2231,7 +1873,7 @@ class TTSAppWindow:
                         parts = data.split(" ", 1)
                         if len(parts) > 1:
                             t = parts[1]
-                            self.root.after(0, lambda text=t: self.speak_custom_text(text, source="ipc"))
+                            _idle(self.speak_custom_text, t, "ipc")
                         conn.sendall(b"OK\n")
                     conn.close()
             except Exception as e:
@@ -2310,7 +1952,7 @@ class TTSAppWindow:
                                         if now - last_trigger > 0.6:
                                             last_trigger = now
                                             print("[TTS] Super + S shortcut detected via evdev!", flush=True)
-                                            self.root.after(0, self.read_clipboard)
+                                            _idle(self.read_clipboard)
                 except Exception:
                     pass
                 finally:
@@ -2425,31 +2067,22 @@ def main():
 
     start_minimized = "--daemon" in args
 
-    root = tk.Tk()
-    app = TTSAppWindow(root, start_minimized=start_minimized)
+    loop = GLib.MainLoop()
+    app = TTSAppDaemon(loop, start_minimized=start_minimized)
 
-    shutdown_event = threading.Event()
-
-    def _cleanup_and_exit(*_args):
-        shutdown_event.set()
-
-    def _poll_shutdown():
-        if shutdown_event.is_set():
-            app.hud.shutdown()
-            app.player.shutdown()
-            try:
-                root.quit()
-                root.destroy()
-            except Exception:
-                pass
-            return
-        root.after(200, _poll_shutdown)
+    def _shutdown_now(*_args):
+        app.shutdown()
+        if loop.is_running():
+            loop.quit()
+        return False
 
     atexit.register(app.player.shutdown)
-    signal.signal(signal.SIGTERM, _cleanup_and_exit)
-    signal.signal(signal.SIGINT, _cleanup_and_exit)
-    root.after(200, _poll_shutdown)
-    root.mainloop()
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, _shutdown_now)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, _shutdown_now)
+    try:
+        loop.run()
+    finally:
+        app.shutdown()
 
 
 if __name__ == "__main__":

@@ -14,16 +14,14 @@ Select or copy any text anywhere (`Ctrl + C`) and simply press **`Super + S`** (
   - **Click**: Instantly read current clipboard text (or stop playback if already speaking).
   - **Right-Click**: Open the full Voice Reader window & settings.
   - Dynamic status indicator (`audio-volume-high` when idle, `media-playback-start` when speaking).
-- 💊 **Floating Modern HUD**: Non-intrusive, unfocusable Dynamic Island pill at the top of your screen showing the active sentence and counter, plus **⏮ Prev**, **⏸/▶ Pause/Resume**, **⏭ Next**, live **- / speed / +** stepper (also supports mouse scroll), and **⏹ Stop** buttons. Automatically hides when finished.
-- 🎛️ **Full-Featured GUI & Text Editor**:
-  - Dark mode interface (Catppuccin Mocha theme).
-  - Large text box to paste or edit text manually, with live highlighting of the active sentence.
-  - **Speed & Pitch sliders**: Fine-tune speech rate (-40% to +80%) and pitch (-40Hz to +40Hz). Speed and voice changes apply live—current playback adjusts speed instantly via `mpv` IPC, and upcoming sentences regenerate automatically with the latest settings.
-  - **Voice selector**: Switch easily between 27 US & UK English Kokoro voices (female & male).
-  - **Speech Cleaner**: Strips Markdown, HTML, decorative symbols, emojis, and raw URL/file-path clutter before speaking (links keep the visible filename/label, code blocks are skipped while plain text blocks are read). Toggle anytime in settings.
-  - **Bounded Debug Log**: Saves raw/cleaned pairs with rule counts and flagged leftovers under `~/.local/share/clipboard-tts/sanitize_logs/` with an automatic **75 MB** ceiling (oldest rotated logs pruned down to 85%).
-  - **Playback controls**: Play, Prev, Pause, Resume, Next, Stop, and Clear.
-  - **History Log**: Keeps recent readings for 1-click re-listening.
+- 💊 **Floating Modern HUD**: Compact, fixed-width Dynamic Island pill at the top of your screen with animated waveform/status indicator, sentence counter (`1/28`), **⏮ Prev**, **⏸/▶ Pause/Resume**, **⏭ Next**, live **- / speed / +** stepper (also supports mouse scroll), and **⏹ Stop** buttons—no cluttered text preview and rock-solid width.
+- 🎛️ **Modern Native Wayland Dashboard (GTK 4 + Libadwaita)**:
+  - Dark obsidian glass interface matching the Dynamic Island pill.
+  - Clean borderless text editor with live word/character counter and active sentence highlighting.
+  - **Floating Playback Dock**: Pill buttons for Read Clipboard, Speak Text, Prev, Pause/Resume, Next, and Stop.
+  - **Voice, Speed & Pitch controls**: Styled voice dropdown, thin pill sliders with `-` / `+` quick steps, and instant live speed updates via `mpv` IPC.
+  - **Native Switches**: Toggle the Floating Island HUD and Smart Text Cleaner.
+  - **Recent Readings**: Rounded clickable history cards for 1-click replay.
 - ⚡ **Sub-Millisecond IPC & Direct Kernel Listener**: Dual-trigger system via direct Linux `/dev/input` evdev listener and fast UNIX domain socket IPC (`/tmp/clipboard_tts.sock`).
 - 🚀 **Autostart on Boot / Login**: Managed by one persistent systemd user service (`clipboard-tts.service`) to keep a single tray item.
 - 🔍 **KRunner (`Alt + Space`) Search Integration**: Searchable by typing `tts`, `voice`, `speak`, `read aloud`, or `clipboard`.
@@ -84,9 +82,10 @@ systemctl --user stop clipboard-tts.service
 
 ```
 clipboard-tts/
-├── tts_app.py            # Core daemon, GUI, Kokoro client, chunked playback, HUD, and tray widget
+├── tts_app.py            # Headless GLib daemon, Kokoro client, chunked playback, IPC & tray widget
+├── dashboard_ui.py       # Modern native Wayland GTK 4 + Libadwaita dashboard & log inspector
 ├── tts_sanitizer.py      # Speech cleaner (Markdown/HTML/paths/code blocks) & bounded debug logger
-├── hud_overlay.py        # Animated GTK4 LayerShell Dynamic Island floating HUD
+├── hud_overlay.py        # Animated fixed-width GTK4 LayerShell Dynamic Island floating HUD
 ├── kokoro_worker.py      # Persistent Kokoro-82M FP32 worker (Python 3.12 venv)
 ├── speak_clipboard.sh    # Fast UNIX socket IPC trigger (<2ms)
 ├── setup_shortcut.sh     # Registers systemd autostart, KDE shortcut, and desktop icons

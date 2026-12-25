@@ -37,12 +37,13 @@ from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo
 
 
 # Canvas dimensions (includes generous margin for soft ambient shadow & slide)
-CANVAS_W = 740
+CANVAS_W = 540
 CANVAS_H = 112
 PILL_H = 48
 BASE_TOP_Y = 20  # resting Y inside canvas (room for shadow + spring overshoot)
-MIN_PILL_W = 450
-MAX_PILL_W = 680
+FIXED_PILL_W = 342.0  # rock-solid width for speaking / paused / synthesizing
+MIN_PILL_W = 240.0
+MAX_PILL_W = 480.0
 
 
 def _clamp(v, lo=0.0, hi=1.0):
@@ -201,8 +202,8 @@ class DynamicIslandTTS:
         self.last_frame = 0.0
         self.phase = 0.0
 
-        self.cur_w = 460.0
-        self.target_w = 460.0
+        self.cur_w = FIXED_PILL_W
+        self.target_w = FIXED_PILL_W
         self.cur_color = STATE_COLORS["speaking"]
         self.target_color = STATE_COLORS["speaking"]
         self.cur_alpha = 0.0
@@ -252,36 +253,12 @@ class DynamicIslandTTS:
         return 200.0
 
     def _compute_target_width(self):
-        ctrl_w = self._controls_cluster_width()
-        if self.state == "synthesizing":
-            tw, _ = self._measure_text("Preparing voice…", self.font_main)
-            badge_w = 0.0
-            if self.total > 1:
-                bw, _ = self._measure_text(f"{self.index + 1}/{self.total}", self.font_badge)
-                badge_w = bw + 18.0
-            return max(MIN_PILL_W, min(MAX_PILL_W, 48 + badge_w + tw + 14 + ctrl_w + 12))
-        elif self.state == "speaking":
-            snippet = _clean_snippet(self.text, 44) or "Speaking…"
-            tw, _ = self._measure_text(snippet, self.font_sub)
-            badge_w = 0.0
-            if self.total > 1:
-                bw, _ = self._measure_text(f"{self.index + 1}/{self.total}", self.font_badge)
-                badge_w = bw + 18.0
-            return max(MIN_PILL_W, min(MAX_PILL_W, 60 + badge_w + tw + 14 + ctrl_w + 12))
-        elif self.state == "paused":
-            snippet = _clean_snippet(self.text, 34)
-            bw, _ = self._measure_text("Paused", self.font_badge)
-            tw, _ = self._measure_text(snippet, self.font_sub)
-            cnt_w = 0.0
-            if self.total > 1:
-                cw, _ = self._measure_text(f"{self.index + 1}/{self.total}", self.font_badge)
-                cnt_w = cw + 16.0
-            content = (bw + 14) + cnt_w + (8 + tw if snippet else 0)
-            return max(MIN_PILL_W, min(MAX_PILL_W, 46 + content + 14 + ctrl_w + 12))
-        else:  # toast
-            msg = _clean_snippet(self.text, 60)
-            tw, _ = self._measure_text(msg, self.font_main)
-            return max(230.0, min(MAX_PILL_W, 48 + tw + 24))
+        if self.state in ("synthesizing", "speaking", "paused"):
+            return FIXED_PILL_W
+        # toast still sizes to fit its short notification message
+        msg = _clean_snippet(self.text, 52)
+        tw, _ = self._measure_text(msg, self.font_main)
+        return max(MIN_PILL_W, min(MAX_PILL_W, 48 + tw + 24))
 
     def _cancel_hide_timer(self):
         if self.hide_timer_id is not None:
@@ -676,24 +653,24 @@ class DynamicIslandTTS:
             _rounded_rect(cr, cx - 1.15, cy - 1.2, 2.3, 6.2, 1.1)
             cr.fill()
 
-    def _draw_counter_chip(self, cr, x, cy, text, alpha, color):
+    def _draw_counter_chip(self, cr, x, cy, text, alpha, color, min_w=54.0):
         tw, _ = self._measure_text(text, self.font_badge)
-        cw = tw + 12.0
-        ch = 20.0
+        cw = max(min_w, tw + 14.0)
+        ch = 22.0
         _rounded_rect(cr, x, cy - ch / 2.0, cw, ch, ch / 2.0)
         cr.set_source_rgba(color[0], color[1], color[2], 0.14 * alpha)
         cr.fill()
         _rounded_rect(cr, x + 0.5, cy - ch / 2.0 + 0.5, cw - 1.0, ch - 1.0, ch / 2.0 - 0.5)
-        cr.set_source_rgba(color[0], color[1], color[2], 0.25 * alpha)
+        cr.set_source_rgba(color[0], color[1], color[2], 0.28 * alpha)
         cr.set_line_width(0.8)
         cr.stroke()
         self._draw_text(
             cr,
             text,
-            x + 6.0,
+            x + (cw - tw) / 2.0,
             cy,
             self.font_badge,
-            (0.88, 0.91, 0.97, 0.90 * alpha),
+            (0.92, 0.94, 0.99, 0.94 * alpha),
         )
         return x + cw
 
@@ -897,84 +874,36 @@ class DynamicIslandTTS:
 
         self._draw_shadow_and_glass(cr, px, py, pw, ph, pr, alpha, color)
 
-        if self.state == "synthesizing":
-            self._draw_synth_orb(cr, px + 26, cy, alpha, color)
-            ctrl_left = self._draw_controls(cr, px + pw - 10, cy, alpha)
-            text_x = px + 46
-            if self.total > 1:
-                text_x = self._draw_counter_chip(
-                    cr, text_x, cy, f"{self.index + 1}/{self.total}", alpha, color
-                ) + 8.0
-            dots = "." * (int(self.phase * 2.4) % 4)
-            max_tw = max(40, ctrl_left - 10 - text_x)
-            self._draw_text(
-                cr,
-                f"Preparing voice{dots}",
-                text_x,
-                cy,
-                self.font_main,
-                (1.0, 0.92, 0.72, 0.96 * alpha),
-                max_width=max_tw,
+        if self.state in ("synthesizing", "speaking", "paused"):
+            if self.state == "synthesizing":
+                self._draw_synth_orb(cr, px + 34, cy, alpha, color)
+            elif self.state == "speaking":
+                self._draw_neural_wave(cr, px + 34, cy, alpha, color)
+            else:
+                self._draw_pause_icon(cr, px + 34, cy, alpha, color)
+
+            if self.total > 0:
+                counter_txt = f"{self.index + 1}/{self.total}"
+            else:
+                dots = "." * (1 + (int(self.phase * 2.4) % 3))
+                counter_txt = dots
+            chip_right = self._draw_counter_chip(
+                cr, px + 62, cy, counter_txt, alpha, color, min_w=54.0
             )
 
-        elif self.state == "speaking":
-            self._draw_neural_wave(cr, px + 34, cy, alpha, color)
-            ctrl_left = self._draw_controls(cr, px + pw - 10, cy, alpha)
-            text_x = px + 60
-            if self.total > 1:
-                text_x = self._draw_counter_chip(
-                    cr, text_x, cy, f"{self.index + 1}/{self.total}", alpha, color
-                ) + 8.0
-            snippet = _clean_snippet(self.text, 48) or "Speaking…"
-            max_tw = max(40, ctrl_left - 10 - text_x)
-            self._draw_text(
-                cr,
-                snippet,
-                text_x,
-                cy,
-                self.font_sub,
-                (0.93, 0.95, 0.99, 0.95 * alpha),
-                max_width=max_tw,
-            )
-
-        elif self.state == "paused":
-            self._draw_pause_icon(cr, px + 26, cy, alpha, color)
-            ctrl_left = self._draw_controls(cr, px + pw - 10, cy, alpha)
-
-            # Warm "Paused" chip
-            bw, _ = self._measure_text("Paused", self.font_badge)
-            chip_x = px + 46
-            chip_w = bw + 12
-            chip_h = 20
-            _rounded_rect(cr, chip_x, cy - chip_h / 2.0, chip_w, chip_h, chip_h / 2.0)
-            cr.set_source_rgba(color[0], color[1], color[2], 0.20 * alpha)
+            # Subtle vertical divider separating live indicator from controls
+            div_x = max(px + 124, chip_right + 8)
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.11 * alpha)
+            cr.rectangle(div_x, cy - 9.0, 1.0, 18.0)
             cr.fill()
-            self._draw_text(cr, "Paused", chip_x + 6, cy, self.font_badge, (color[0], color[1], color[2], 0.98 * alpha))
 
-            tx = chip_x + chip_w + 6
-            if self.total > 1:
-                tx = self._draw_counter_chip(
-                    cr, tx, cy, f"{self.index + 1}/{self.total}", alpha, color
-                ) + 8.0
-            snippet = _clean_snippet(self.text, 38)
-            if snippet:
-                max_tw = max(20, ctrl_left - 10 - tx)
-                if max_tw > 30:
-                    self._draw_text(
-                        cr,
-                        snippet,
-                        tx,
-                        cy,
-                        self.font_sub,
-                        (0.84, 0.87, 0.93, 0.88 * alpha),
-                        max_width=max_tw,
-                    )
+            self._draw_controls(cr, px + pw - 10, cy, alpha)
 
         else:  # toast
             self.btn_rects = {}
             self.speed_rect = None
             self._draw_toast_icon(cr, px + 26, cy, alpha, color)
-            msg = _clean_snippet(self.text, 60)
+            msg = _clean_snippet(self.text, 52)
             text_x = px + 46
             max_tw = max(40, px + pw - 20 - text_x)
             self._draw_text(
