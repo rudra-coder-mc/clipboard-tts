@@ -14,13 +14,13 @@ Select or copy any text anywhere (`Ctrl + C`) and simply press **`Super + S`** (
   - **Click**: Instantly read current clipboard text (or stop playback if already speaking).
   - **Right-Click**: Open the full Voice Reader window & settings.
   - Dynamic status indicator (`audio-volume-high` when idle, `media-playback-start` when speaking).
-- 💊 **Floating Modern HUD**: Non-intrusive, unfocusable status pill at the top of your screen showing speech preview and an instant **⏹ Stop** button. Automatically hides when finished.
+- 💊 **Floating Modern HUD**: Non-intrusive, unfocusable Dynamic Island pill at the top of your screen showing the active sentence and counter, plus **⏮ Prev**, **⏸/▶ Pause/Resume**, **⏭ Next**, live **- / speed / +** stepper (also supports mouse scroll), and **⏹ Stop** buttons. Automatically hides when finished.
 - 🎛️ **Full-Featured GUI & Text Editor**:
   - Dark mode interface (Catppuccin Mocha theme).
-  - Large text box to paste or edit text manually.
-  - **Speed & Pitch sliders**: Fine-tune speech rate (-40% to +80%) and pitch (-40Hz to +40Hz).
+  - Large text box to paste or edit text manually, with live highlighting of the active sentence.
+  - **Speed & Pitch sliders**: Fine-tune speech rate (-40% to +80%) and pitch (-40Hz to +40Hz). Speed and voice changes apply live—current playback adjusts speed instantly via `mpv` IPC, and upcoming sentences regenerate automatically with the latest settings.
   - **Voice selector**: Switch easily between 27 US & UK English Kokoro voices (female & male).
-  - **Playback controls**: Play, Pause, Resume, Stop, and Clear.
+  - **Playback controls**: Play, Prev, Pause, Resume, Next, Stop, and Clear.
   - **History Log**: Keeps recent readings for 1-click re-listening.
 - ⚡ **Sub-Millisecond IPC & Direct Kernel Listener**: Dual-trigger system via direct Linux `/dev/input` evdev listener and fast UNIX domain socket IPC (`/tmp/clipboard_tts.sock`).
 - 🚀 **Autostart on Boot / Login**: Managed by one persistent systemd user service (`clipboard-tts.service`) to keep a single tray item.
@@ -44,7 +44,11 @@ cd ~/Desktop/clipboard-tts
 | :--- | :--- |
 | **Read Copied Text Aloud** | Copy text (`Ctrl + C`) → Press **`Super + S`** |
 | **System Tray Widget** | Click the speaker icon in your bottom taskbar |
-| **Pause / Resume Playback** | Click **Pause / Resume** in GUI or send IPC signal |
+| **Pause / Resume Playback** | Click **Pause / Resume** on HUD/GUI or run `tts_app.py --pause` |
+| **Previous / Next Sentence** | Click **Prev / Next** on HUD/GUI or run `tts_app.py --prev` / `--next` |
+| **Change Speed Live** | Use HUD **- / +** buttons (or scroll), GUI slider/`-0.1x`/`+0.1x`, or `tts_app.py --speed +10` / `1.5x` |
+| **Reload External Config** | Automatic on next reading/sentence, or run `tts_app.py --reload` |
+| **Check Playback Status** | `tts_app.py --status` |
 | **Stop Playback** | Press **⏹ Stop** on floating HUD, tray widget, or GUI |
 | **Open App & Text Box** | **`Alt + Space`** → Type `tts` → Press Enter |
 | **Desktop Launcher** | Double-click **`Text to Voice`** on your Desktop |

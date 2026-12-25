@@ -48,55 +48,99 @@ SOCKET_PATH = "/tmp/clipboard_tts.sock"
 DEFAULT_VOICE = "af_heart"
 
 
+_ABBREV_RE = re.compile(
+    r"(?:\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e|Fig|No|Vol|Dept|Inc|Ltd|Co)|(?:\b[A-Z]))\.$",
+    re.IGNORECASE,
+)
+
+
+def _split_long_segment(seg, max_chars):
+    """Break a single overly long sentence on clause boundaries, then words."""
+    if len(seg) <= max_chars:
+        return [seg]
+    pieces = []
+    clauses = re.split(r"(?<=[,;:])\s+", seg)
+    buf = ""
+    for clause in clauses:
+        clause = clause.strip()
+        if not clause:
+            continue
+        if len(clause) > max_chars:
+            if buf:
+                pieces.append(buf)
+                buf = ""
+            word_buf = ""
+            for w in clause.split():
+                candidate = f"{word_buf} {w}".strip() if word_buf else w
+                if len(candidate) > max_chars and word_buf:
+                    pieces.append(word_buf)
+                    word_buf = w
+                else:
+                    word_buf = candidate
+            if word_buf:
+                buf = word_buf
+        elif not buf:
+            buf = clause
+        elif len(buf) + 1 + len(clause) <= max_chars:
+            buf = f"{buf} {clause}"
+        else:
+            pieces.append(buf)
+            buf = clause
+    if buf:
+        pieces.append(buf)
+    return pieces
+
+
 def split_text_chunks(text, max_chars=320):
-    """Split text into natural sentence chunks so long readings start playing quickly."""
+    """Split text into individual sentences for responsive playback and sentence skipping."""
     text = re.sub(r"\r\n?", "\n", text).strip()
     if not text:
         return []
-    if len(text) <= max_chars:
-        return [text]
 
-    # Split on blank lines / newlines first, then sentence boundaries.
-    segments = []
+    sentences = []
     for para in re.split(r"\n+", text):
         para = para.strip()
         if not para:
             continue
-        for sent in re.split(r"(?<=[.!?])\s+", para):
-            sent = sent.strip()
-            if sent:
-                segments.append(sent)
+        raw_parts = re.split(r"(?<=[.!?])(?:[\"')\]]*)\s+", para)
+        pending = ""
+        for part in raw_parts:
+            part = part.strip()
+            if not part:
+                continue
+            combined = f"{pending} {part}".strip() if pending else part
+            # Keep abbreviations and bare list markers attached to the following sentence.
+            if _ABBREV_RE.search(part) or re.fullmatch(r"\d+[.)]", part):
+                pending = combined
+                continue
+            pending = ""
+            sentences.extend(_split_long_segment(combined, max_chars))
+        if pending:
+            sentences.extend(_split_long_segment(pending, max_chars))
 
-    chunks = []
-    current = ""
-    for seg in segments:
-        if len(seg) > max_chars:
-            if current:
-                chunks.append(current)
-                current = ""
-            # Break very long sentence on clause punctuation or word boundaries.
-            words = seg.split()
-            buf = ""
-            for w in words:
-                candidate = f"{buf} {w}".strip() if buf else w
-                if len(candidate) > max_chars and buf:
-                    chunks.append(buf)
-                    buf = w
-                else:
-                    buf = candidate
-            if buf:
-                chunks.append(buf)
-        elif not current:
-            current = seg
-        elif len(current) + 1 + len(seg) <= max_chars:
-            current = f"{current} {seg}"
-        else:
-            chunks.append(current)
-            current = seg
+    return sentences
 
-    if current:
-        chunks.append(current)
-    return chunks
+
+def rate_to_speed(rate_percent):
+    return max(0.5, min(2.0, 1.0 + (float(rate_percent) / 100.0)))
+
+
+def clamp_rate(rate_percent):
+    return max(-40, min(80, int(round(float(rate_percent)))))
+
+
+def _send_mpv_command(ipc_path, command_list, timeout=0.35):
+    """Send a JSON IPC command to a running mpv instance."""
+    if not ipc_path or not os.path.exists(ipc_path):
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(ipc_path)
+            s.sendall((json.dumps({"command": command_list}) + "\n").encode("utf-8"))
+        return True
+    except Exception:
+        return False
 
 
 class KokoroClient:
@@ -300,10 +344,15 @@ def load_config():
 
 def save_config(cfg):
     try:
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        tmp_path = CONFIG_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2)
+        os.replace(tmp_path, CONFIG_FILE)
+        return os.path.getmtime(CONFIG_FILE)
     except Exception as e:
         print(f"Error saving config: {e}", flush=True)
+        return None
 
 
 def load_history():
@@ -372,22 +421,41 @@ def get_clipboard_text():
 
 class TTSPlayer:
     """
-    Handles audio synthesis via local Kokoro-82M FP32 (isolated Python 3.12 worker)
-    with chunked streaming playback via mpv, plus Edge TTS / espeak-ng fallbacks.
+    Handles sentence-by-sentence synthesis via local Kokoro-82M FP32
+    (isolated Python 3.12 worker) with lookahead caching, instant skip
+    forward/backward, live mpv speed control, and automatic settings reload.
     """
     STATE_IDLE = "IDLE"
     STATE_SYNTHESIZING = "SYNTHESIZING"
     STATE_PLAYING = "PLAYING"
     STATE_PAUSED = "PAUSED"
+    CACHE_BEHIND = 3
+    CACHE_AHEAD = 2
 
-    def __init__(self, on_state_change=None):
+    def __init__(self, on_state_change=None, config_provider=None):
         self.state = self.STATE_IDLE
         self.on_state_change = on_state_change
+        self.config_provider = config_provider
         self.current_process = None
         self.current_text = ""
         self.lock = threading.Lock()
+        self._cond = threading.Condition(self.lock)
         self._cancel_event = threading.Event()
+        self._skip_event = threading.Event()
         self._run_id = 0
+        self._chunks = []
+        self._current_index = 0
+        self._audio_cache = {}
+        self._playing_path = None
+        self._active_mpv_ipc = None
+        self._active_synth_speed = 1.0
+        self._sigstopped = False
+        self._settings = {
+            "voice": DEFAULT_VOICE,
+            "rate": 0,
+            "pitch": 0,
+        }
+        self._settings_version = 0
         self.kokoro = KokoroClient()
 
     def warmup(self):
@@ -404,58 +472,284 @@ class TTSPlayer:
         self.stop()
         self.kokoro.shutdown()
 
+    def get_status(self):
+        with self.lock:
+            total = len(self._chunks)
+            idx = self._current_index
+            if 0 <= idx < total:
+                current_sentence = self._chunks[idx]
+            else:
+                current_sentence = self.current_text
+            settings = self._settings.copy()
+            state = self.state
+        speed = rate_to_speed(settings["rate"])
+        return {
+            "state": state,
+            "text": current_sentence,
+            "index": idx,
+            "total": total,
+            "rate": settings["rate"],
+            "speed": round(speed, 2),
+            "voice": settings["voice"],
+            "pitch": settings["pitch"],
+        }
+
     def set_state(self, new_state, extra_info=""):
         with self.lock:
             self.state = new_state
         if self.on_state_change:
             self.on_state_change(new_state, extra_info)
 
+    def _emit_state(self):
+        with self.lock:
+            state = self.state
+            idx = self._current_index
+            text = self._chunks[idx] if 0 <= idx < len(self._chunks) else self.current_text
+        if self.on_state_change:
+            self.on_state_change(state, text)
+
     def is_active(self):
         return self.state in (self.STATE_SYNTHESIZING, self.STATE_PLAYING, self.STATE_PAUSED)
+
+    def _apply_settings_locked(self, voice=None, rate=None, pitch=None):
+        """Update internal settings under lock; returns (changed, rate_changed, paths_to_remove, ipc_path, ratio)."""
+        new_voice = normalize_voice(voice) if voice is not None else self._settings["voice"]
+        new_rate = clamp_rate(rate) if rate is not None else self._settings["rate"]
+        new_pitch = int(pitch) if pitch is not None else self._settings["pitch"]
+
+        voice_changed = new_voice != self._settings["voice"]
+        rate_changed = new_rate != self._settings["rate"]
+        pitch_changed = new_pitch != self._settings["pitch"]
+        changed = voice_changed or rate_changed or pitch_changed
+
+        paths_to_remove = []
+        ipc_path = None
+        ratio = None
+
+        if changed:
+            self._settings = {
+                "voice": new_voice,
+                "rate": new_rate,
+                "pitch": new_pitch,
+            }
+            self._settings_version += 1
+            stale_keys = [
+                k for k, entry in self._audio_cache.items()
+                if entry["settings_version"] != self._settings_version
+            ]
+            for k in stale_keys:
+                entry = self._audio_cache.pop(k)
+                if entry["path"] != self._playing_path:
+                    paths_to_remove.append(entry["path"])
+            if rate_changed and self._active_mpv_ipc and self.state in (self.STATE_PLAYING, self.STATE_PAUSED):
+                ipc_path = self._active_mpv_ipc
+                synth_speed = self._active_synth_speed if self._active_synth_speed > 0 else 1.0
+                ratio = max(0.25, min(4.0, rate_to_speed(new_rate) / synth_speed))
+            self._cond.notify_all()
+
+        return changed, rate_changed, paths_to_remove, ipc_path, ratio
+
+    def update_settings(self, voice=None, rate=None, pitch=None, notify=True):
+        """Apply new voice/rate/pitch immediately, including live mpv speed update."""
+        with self.lock:
+            changed, rate_changed, stale_paths, ipc_path, ratio = self._apply_settings_locked(
+                voice=voice, rate=rate, pitch=pitch
+            )
+            active = self.state in (self.STATE_SYNTHESIZING, self.STATE_PLAYING, self.STATE_PAUSED)
+            new_settings = self._settings.copy()
+
+        for p in stale_paths:
+            self._safe_remove(p)
+
+        if ipc_path and ratio is not None:
+            _send_mpv_command(ipc_path, ["set_property", "speed", round(ratio, 4)])
+
+        if changed:
+            print(
+                f"[TTS] Settings updated: voice='{new_settings['voice']}', "
+                f"rate={new_settings['rate']:+d}% ({rate_to_speed(new_settings['rate']):.2f}x), "
+                f"pitch={new_settings['pitch']:+d}Hz",
+                flush=True,
+            )
+            if notify and active:
+                self._emit_state()
+        return changed
+
+    def _refresh_settings_from_provider(self, notify=False):
+        if not self.config_provider:
+            return
+        try:
+            cfg = self.config_provider()
+        except Exception as exc:
+            print(f"[TTS] Config reload error: {exc}", flush=True)
+            return
+        if not cfg:
+            return
+        self.update_settings(
+            voice=cfg.get("voice"),
+            rate=cfg.get("rate"),
+            pitch=cfg.get("pitch"),
+            notify=notify,
+        )
+
+    def _terminate_proc(self, proc, ipc_path=None, was_sigstopped=False):
+        if not proc:
+            return
+        try:
+            if was_sigstopped:
+                os.kill(proc.pid, signal.SIGCONT)
+            elif ipc_path:
+                _send_mpv_command(ipc_path, ["quit"], timeout=0.15)
+            proc.terminate()
+            proc.wait(timeout=0.4)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def _prune_cache_locked(self, cur_idx, version):
+        stale = []
+        keep_keys = list(self._audio_cache.keys())
+        for k in keep_keys:
+            entry = self._audio_cache[k]
+            if (
+                entry["settings_version"] != version
+                or k < cur_idx - self.CACHE_BEHIND
+                or k > cur_idx + self.CACHE_AHEAD
+            ):
+                self._audio_cache.pop(k, None)
+                if entry["path"] != self._playing_path:
+                    stale.append(entry["path"])
+        return stale
 
     def stop(self):
         """Immediately stop any active synthesis and audio playback."""
         with self.lock:
+            self._run_id += 1
             self._cancel_event.set()
+            self._skip_event.set()
             proc = self.current_process
-            state = self.state
+            ipc_path = self._active_mpv_ipc
+            sigstopped = self._sigstopped
             self.current_process = None
-        if proc:
-            try:
-                if state == self.STATE_PAUSED:
-                    os.kill(proc.pid, signal.SIGCONT)
-                proc.terminate()
-                proc.wait(timeout=0.4)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+            self._active_mpv_ipc = None
+            self._sigstopped = False
+            self._chunks = []
+            self._current_index = 0
+            stale_paths = [
+                e["path"] for e in self._audio_cache.values()
+                if e["path"] != self._playing_path
+            ]
+            self._audio_cache.clear()
+            self._cond.notify_all()
+
+        self._terminate_proc(proc, ipc_path=ipc_path, was_sigstopped=sigstopped)
+        for p in stale_paths:
+            self._safe_remove(p)
         print("[TTS] Playback stopped.", flush=True)
         self.set_state(self.STATE_IDLE)
+
+    def _jump_to_offset(self, delta):
+        with self.lock:
+            if not self._chunks or self.state not in (
+                self.STATE_SYNTHESIZING, self.STATE_PLAYING, self.STATE_PAUSED
+            ):
+                return False
+            total = len(self._chunks)
+            if delta < 0:
+                target = max(0, self._current_index + delta)
+            else:
+                target = self._current_index + delta
+                if target >= total:
+                    # Skipping past the final sentence finishes playback cleanly.
+                    should_stop = True
+                else:
+                    should_stop = False
+            if delta < 0:
+                should_stop = False
+
+            if not should_stop:
+                self._current_index = target
+                self._skip_event.set()
+                proc = self.current_process
+                ipc_path = self._active_mpv_ipc
+                sigstopped = self._sigstopped
+                if self.state == self.STATE_PAUSED:
+                    self.state = self.STATE_PLAYING
+                self._cond.notify_all()
+                target_text = self._chunks[target]
+            else:
+                proc = None
+                ipc_path = None
+                sigstopped = False
+                target_text = ""
+
+        if should_stop:
+            self.stop()
+            return True
+
+        print(f"[TTS] Skipping to sentence {target + 1}/{total}: {target_text[:60]}", flush=True)
+        self._terminate_proc(proc, ipc_path=ipc_path, was_sigstopped=sigstopped)
+        if self.on_state_change:
+            self.on_state_change(self.state, target_text)
+        return True
+
+    def next_sentence(self):
+        """Skip forward to the next sentence."""
+        return self._jump_to_offset(1)
+
+    def prev_sentence(self):
+        """Skip backward to the previous sentence (or restart the first sentence)."""
+        return self._jump_to_offset(-1)
 
     def toggle_pause(self):
         """Toggle pause/resume of active audio playback."""
         with self.lock:
             if not self.current_process or self.state not in (self.STATE_PLAYING, self.STATE_PAUSED):
                 return
-            if self.state == self.STATE_PLAYING:
+            proc = self.current_process
+            ipc_path = self._active_mpv_ipc
+            was_playing = self.state == self.STATE_PLAYING
+            sigstopped = self._sigstopped
+
+        if was_playing:
+            ok = _send_mpv_command(ipc_path, ["set_property", "pause", True]) if ipc_path else False
+            used_sigstop = False
+            if not ok:
                 try:
-                    os.kill(self.current_process.pid, signal.SIGSTOP)
-                    self.state = self.STATE_PAUSED
-                    print("[TTS] Playback paused.", flush=True)
+                    os.kill(proc.pid, signal.SIGSTOP)
+                    used_sigstop = True
                 except Exception as e:
                     print(f"Pause error: {e}", flush=True)
-            elif self.state == self.STATE_PAUSED:
+                    return
+            with self.lock:
+                if self.current_process is proc:
+                    self.state = self.STATE_PAUSED
+                    self._sigstopped = used_sigstop
+                    print("[TTS] Playback paused.", flush=True)
+        else:
+            if sigstopped:
                 try:
-                    os.kill(self.current_process.pid, signal.SIGCONT)
-                    self.state = self.STATE_PLAYING
-                    print("[TTS] Playback resumed.", flush=True)
+                    os.kill(proc.pid, signal.SIGCONT)
                 except Exception as e:
                     print(f"Resume error: {e}", flush=True)
+                    return
+            else:
+                ok = _send_mpv_command(ipc_path, ["set_property", "pause", False]) if ipc_path else False
+                if not ok:
+                    try:
+                        os.kill(proc.pid, signal.SIGCONT)
+                    except Exception as e:
+                        print(f"Resume error: {e}", flush=True)
+                        return
+            with self.lock:
+                if self.current_process is proc:
+                    self.state = self.STATE_PLAYING
+                    self._sigstopped = False
+                    print("[TTS] Playback resumed.", flush=True)
 
-        if self.on_state_change:
-            self.on_state_change(self.state, self.current_text)
+        self._emit_state()
 
     def _safe_remove(self, path):
         if path and os.path.exists(path):
@@ -464,27 +758,62 @@ class TTSPlayer:
             except Exception:
                 pass
 
-    def _play_file(self, audio_path, cancel_event, run_id):
-        if cancel_event.is_set():
+    def _play_file(self, audio_path, synth_speed, cancel_event, skip_event, run_id):
+        if cancel_event.is_set() or skip_event.is_set():
             return False
-        proc = subprocess.Popen(
-            ["mpv", "--no-video", "--really-quiet", audio_path],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
-        )
+
+        ipc_path = f"/tmp/clipboard_tts_mpv_{os.getpid()}_{run_id}_{int(time.time() * 1000) % 1000000}.sock"
+        self._safe_remove(ipc_path)
+
         with self.lock:
-            if self._run_id != run_id or cancel_event.is_set():
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
+            if self._run_id != run_id or cancel_event.is_set() or skip_event.is_set():
                 return False
-            self.current_process = proc
-        proc.wait()
-        with self.lock:
-            if self.current_process is proc:
-                self.current_process = None
-        return not cancel_event.is_set()
+            desired_speed = rate_to_speed(self._settings["rate"])
+            base_synth = synth_speed if synth_speed > 0 else 1.0
+            init_ratio = max(0.25, min(4.0, desired_speed / base_synth))
+            self._playing_path = audio_path
+            self._active_synth_speed = base_synth
+            self._active_mpv_ipc = ipc_path
+            self._sigstopped = False
+
+        cmd = [
+            "mpv",
+            "--no-video",
+            "--really-quiet",
+            "--audio-pitch-correction=yes",
+            f"--speed={init_ratio:.4f}",
+            f"--input-ipc-server={ipc_path}",
+            audio_path,
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            with self.lock:
+                if self._run_id != run_id or cancel_event.is_set() or skip_event.is_set():
+                    self._terminate_proc(proc, ipc_path=ipc_path)
+                    self._playing_path = None
+                    self._active_mpv_ipc = None
+                    return False
+                self.current_process = proc
+
+            proc.wait()
+            return not cancel_event.is_set() and not skip_event.is_set()
+        finally:
+            with self.lock:
+                if self._active_mpv_ipc == ipc_path:
+                    self._active_mpv_ipc = None
+                if self.current_process is not None and self.current_process.poll() is not None:
+                    self.current_process = None
+                self._sigstopped = False
+                if self._playing_path == audio_path:
+                    self._playing_path = None
+                still_cached = any(e["path"] == audio_path for e in self._audio_cache.values())
+            self._safe_remove(ipc_path)
+            if not still_cached:
+                self._safe_remove(audio_path)
 
     def _fallback_synthesize(self, text, voice, rate_percent, pitch_hz):
         """Fallback to edge-tts (if installed) and finally espeak-ng."""
@@ -520,120 +849,242 @@ class TTSPlayer:
         return None
 
     def speak(self, text, voice=DEFAULT_VOICE, rate_percent=0, pitch_hz=0):
-        """Speak given text in a background thread using Kokoro-82M FP32."""
+        """Speak given text sentence-by-sentence in a background thread."""
         text = text.strip()
         if not text:
             return
 
+        # Reload latest settings from disk before starting a new reading if available.
+        if self.config_provider:
+            try:
+                fresh = self.config_provider()
+                if fresh:
+                    voice = fresh.get("voice", voice)
+                    rate_percent = fresh.get("rate", rate_percent)
+                    pitch_hz = fresh.get("pitch", pitch_hz)
+            except Exception:
+                pass
+
         voice = normalize_voice(voice)
-        speed = max(0.5, min(2.0, 1.0 + (rate_percent / 100.0)))
+        rate_percent = clamp_rate(rate_percent)
+        pitch_hz = int(pitch_hz)
+        chunks = split_text_chunks(text, max_chars=320)
+        if not chunks:
+            return
 
         self.stop()
         cancel_event = threading.Event()
+        skip_event = threading.Event()
         with self.lock:
             self._run_id += 1
             run_id = self._run_id
             self._cancel_event = cancel_event
+            self._skip_event = skip_event
             self.current_text = text
+            self._chunks = chunks
+            self._current_index = 0
+            self._audio_cache = {}
+            self._settings = {
+                "voice": voice,
+                "rate": rate_percent,
+                "pitch": pitch_hz,
+            }
+            self._settings_version += 1
 
         def worker():
             words_count = len(text.split())
-            chunks = split_text_chunks(text, max_chars=320)
+            stamp = int(time.time() * 1000)
+            failed_indices = {}
             print(
-                f"[TTS] Synthesizing {words_count} words ({len(chunks)} chunk(s)) "
-                f"with Kokoro '{voice}' (speed: {speed:.2f}x)...",
+                f"[TTS] Synthesizing {words_count} words ({len(chunks)} sentence(s)) "
+                f"with Kokoro '{voice}' (speed: {rate_to_speed(rate_percent):.2f}x)...",
                 flush=True,
             )
-            self.set_state(self.STATE_SYNTHESIZING, text)
+            self.set_state(self.STATE_SYNTHESIZING, chunks[0])
 
-            chunk_q = queue.Queue(maxsize=2)
-            producer_state = {"kokoro_failed": False, "first_chunk_ok": False}
+            def prefetcher():
+                while True:
+                    with self.lock:
+                        if self._run_id != run_id or cancel_event.is_set():
+                            return
+                        cur_idx = self._current_index
+                        version = self._settings_version
+                        settings = self._settings.copy()
+                        stale_paths = self._prune_cache_locked(cur_idx, version)
 
-            def _put(item):
-                while not cancel_event.is_set():
-                    try:
-                        chunk_q.put(item, timeout=0.1)
-                        return True
-                    except queue.Full:
-                        continue
-                return False
-
-            def producer():
-                stamp = int(time.time() * 1000)
-                for idx, chunk in enumerate(chunks):
-                    if cancel_event.is_set():
-                        break
-                    out_file = os.path.join(CACHE_DIR, f"kokoro_{stamp}_{idx}.wav")
-                    try:
-                        info = self.kokoro.synthesize(chunk, out_file, voice=voice, speed=speed)
-                        if cancel_event.is_set() or not os.path.exists(out_file) or os.path.getsize(out_file) <= 100:
-                            self._safe_remove(out_file)
+                        target_idx = None
+                        for offset in range(self.CACHE_AHEAD + 1):
+                            cand = cur_idx + offset
+                            if cand >= len(chunks):
+                                break
+                            cached = self._audio_cache.get(cand)
+                            if cached and cached["settings_version"] == version:
+                                continue
+                            if failed_indices.get(cand) == version:
+                                continue
+                            target_idx = cand
                             break
-                        producer_state["first_chunk_ok"] = True
+
+                        if target_idx is None:
+                            self._cond.wait(timeout=0.25)
+                            target_to_delete = stale_paths
+                            do_synth = False
+                        else:
+                            target_to_delete = stale_paths
+                            do_synth = True
+
+                    for p in target_to_delete:
+                        self._safe_remove(p)
+
+                    if not do_synth:
+                        continue
+
+                    synth_voice = settings["voice"]
+                    synth_rate = settings["rate"]
+                    synth_pitch = settings["pitch"]
+                    synth_speed = rate_to_speed(synth_rate)
+                    out_file = os.path.join(CACHE_DIR, f"kokoro_{stamp}_{target_idx}_{version}.wav")
+                    try:
+                        info = self.kokoro.synthesize(
+                            chunks[target_idx], out_file, voice=synth_voice, speed=synth_speed
+                        )
+                        if not os.path.exists(out_file) or os.path.getsize(out_file) <= 100:
+                            raise RuntimeError("Empty audio output")
                         print(
-                            f"[TTS] Kokoro chunk {idx + 1}/{len(chunks)} ready in {info['synth_s']:.2f}s "
-                            f"({info['duration_s']:.2f}s audio, {os.path.getsize(out_file)/1024:.1f} KB)",
+                            f"[TTS] Kokoro sentence {target_idx + 1}/{len(chunks)} ready in "
+                            f"{info['synth_s']:.2f}s ({info['duration_s']:.2f}s audio, "
+                            f"{os.path.getsize(out_file)/1024:.1f} KB, {synth_speed:.2f}x)",
                             flush=True,
                         )
-                        if not _put((out_file, chunk)):
+                        keep = False
+                        with self.lock:
+                            if (
+                                self._run_id == run_id
+                                and not cancel_event.is_set()
+                                and self._settings_version == version
+                                and (self._current_index - self.CACHE_BEHIND) <= target_idx <= (self._current_index + self.CACHE_AHEAD)
+                            ):
+                                old = self._audio_cache.get(target_idx)
+                                self._audio_cache[target_idx] = {
+                                    "path": out_file,
+                                    "settings_version": version,
+                                    "voice": synth_voice,
+                                    "speed": synth_speed,
+                                    "pitch": synth_pitch,
+                                }
+                                keep = True
+                                old_path = old["path"] if old and old["path"] != self._playing_path else None
+                                self._cond.notify_all()
+                            else:
+                                old_path = None
+                        if old_path:
+                            self._safe_remove(old_path)
+                        if not keep:
                             self._safe_remove(out_file)
-                            break
                     except Exception as exc:
                         self._safe_remove(out_file)
-                        print(f"[TTS] Kokoro engine error on chunk {idx + 1}: {exc}", flush=True)
-                        if idx == 0:
-                            producer_state["kokoro_failed"] = True
-                        break
-                _put(None)
+                        print(f"[TTS] Kokoro error on sentence {target_idx + 1}: {exc}", flush=True)
+                        with self.lock:
+                            failed_indices[target_idx] = version
+                            self._cond.notify_all()
 
-            prod_thread = threading.Thread(target=producer, daemon=True)
-            prod_thread.start()
+            threading.Thread(target=prefetcher, daemon=True).start()
 
             played_any = False
             try:
                 while not cancel_event.is_set():
-                    try:
-                        item = chunk_q.get(timeout=0.1)
-                    except queue.Empty:
-                        continue
-                    if item is None:
-                        break
-                    audio_path, chunk_text = item
-                    try:
-                        if not played_any:
-                            self.set_state(self.STATE_PLAYING, text)
-                            print("[TTS] Starting audio playback...", flush=True)
-                            played_any = True
-                        self._play_file(audio_path, cancel_event, run_id)
-                    finally:
-                        self._safe_remove(audio_path)
+                    # Automatically pick up external config edits between sentences.
+                    self._refresh_settings_from_provider(notify=False)
 
-                if not played_any and producer_state["kokoro_failed"] and not cancel_event.is_set():
-                    fb_file = self._fallback_synthesize(text, voice, rate_percent, pitch_hz)
-                    if fb_file and not cancel_event.is_set():
-                        try:
-                            self.set_state(self.STATE_PLAYING, text)
-                            print("[TTS] Starting fallback audio playback...", flush=True)
-                            played_any = True
-                            self._play_file(fb_file, cancel_event, run_id)
-                        finally:
-                            self._safe_remove(fb_file)
+                    with self.lock:
+                        if self._run_id != run_id or cancel_event.is_set():
+                            break
+                        cur_idx = self._current_index
+                        if cur_idx < 0 or cur_idx >= len(chunks):
+                            break
+                        skip_event.clear()
+                        version = self._settings_version
+                        settings = self._settings.copy()
+                        entry = self._audio_cache.get(cur_idx)
+                        ready = entry is not None and entry["settings_version"] == version
+                        failed_here = failed_indices.get(cur_idx) == version
+
+                    if not ready and not failed_here:
+                        self.set_state(self.STATE_SYNTHESIZING, chunks[cur_idx])
+                        with self.lock:
+                            self._cond.notify_all()
+                            while (
+                                self._run_id == run_id
+                                and not cancel_event.is_set()
+                                and not skip_event.is_set()
+                                and self._current_index == cur_idx
+                                and self._settings_version == version
+                            ):
+                                entry = self._audio_cache.get(cur_idx)
+                                if entry and entry["settings_version"] == version:
+                                    ready = True
+                                    break
+                                if failed_indices.get(cur_idx) == version:
+                                    failed_here = True
+                                    break
+                                self._cond.wait(timeout=0.2)
+                        if cancel_event.is_set():
+                            break
+                        if skip_event.is_set():
+                            continue
+                        if not ready and not failed_here:
+                            continue
+
+                    if failed_here:
+                        fb_file = self._fallback_synthesize(
+                            chunks[cur_idx], settings["voice"], settings["rate"], settings["pitch"]
+                        )
+                        if not fb_file or cancel_event.is_set():
+                            with self.lock:
+                                if not skip_event.is_set() and self._current_index == cur_idx:
+                                    self._current_index += 1
+                            continue
+                        audio_path = fb_file
+                        synth_speed = rate_to_speed(settings["rate"])
+                    else:
+                        audio_path = entry["path"]
+                        synth_speed = entry["speed"]
+
+                    self.set_state(self.STATE_PLAYING, chunks[cur_idx])
+                    if not played_any:
+                        print("[TTS] Starting audio playback...", flush=True)
+                        played_any = True
+
+                    finished_naturally = self._play_file(
+                        audio_path, synth_speed, cancel_event, skip_event, run_id
+                    )
+                    if cancel_event.is_set():
+                        break
+                    if finished_naturally:
+                        with self.lock:
+                            if self._current_index == cur_idx and not skip_event.is_set():
+                                self._current_index += 1
 
                 if played_any and not cancel_event.is_set():
                     print("[TTS] Playback finished.", flush=True)
             except Exception as e:
                 print(f"[TTS] Playback error: {e}", flush=True)
             finally:
-                # Drain and remove any unplayed pre-synthesized chunks.
-                while True:
-                    try:
-                        leftover = chunk_q.get_nowait()
-                    except queue.Empty:
-                        break
-                    if leftover is not None:
-                        self._safe_remove(leftover[0])
                 with self.lock:
                     is_current = self._run_id == run_id
+                    if is_current:
+                        cleanup_paths = [
+                            e["path"] for e in self._audio_cache.values()
+                            if e["path"] != self._playing_path
+                        ]
+                        self._audio_cache.clear()
+                        self._chunks = []
+                        self._current_index = 0
+                        self._cond.notify_all()
+                    else:
+                        cleanup_paths = []
+                for p in cleanup_paths:
+                    self._safe_remove(p)
                 if is_current:
                     self.set_state(self.STATE_IDLE)
 
@@ -713,10 +1164,23 @@ class FloatingHud:
     Runs as a tiny warm helper process so it never steals focus or conflicts
     with Tkinter's main loop, and auto-restarts if closed.
     """
-    def __init__(self, root, on_stop=None, on_click=None):
+    def __init__(
+        self,
+        root,
+        on_stop=None,
+        on_click=None,
+        on_prev=None,
+        on_next=None,
+        on_toggle_pause=None,
+        on_speed_delta=None,
+    ):
         self.root = root
         self.on_stop = on_stop
         self.on_click = on_click
+        self.on_prev = on_prev
+        self.on_next = on_next
+        self.on_toggle_pause = on_toggle_pause
+        self.on_speed_delta = on_speed_delta
         self._proc = None
         self._lock = threading.Lock()
         self._script = os.path.join(APP_DIR, "hud_overlay.py")
@@ -763,6 +1227,16 @@ class FloatingHud:
                     self.root.after(0, self.on_stop)
                 elif ev == "click" and self.on_click:
                     self.root.after(0, self.on_click)
+                elif ev == "prev" and self.on_prev:
+                    self.root.after(0, self.on_prev)
+                elif ev == "next" and self.on_next:
+                    self.root.after(0, self.on_next)
+                elif ev == "toggle_pause" and self.on_toggle_pause:
+                    self.root.after(0, self.on_toggle_pause)
+                elif ev == "speed_delta" and self.on_speed_delta:
+                    delta = int(msg.get("delta", 0))
+                    if delta:
+                        self.root.after(0, lambda d=delta: self.on_speed_delta(d))
         except Exception:
             pass
 
@@ -780,14 +1254,22 @@ class FloatingHud:
                 self._proc = None
                 return False
 
-    def show(self, text, state=TTSPlayer.STATE_PLAYING):
+    def show(self, text, state=TTSPlayer.STATE_PLAYING, index=0, total=0, speed=1.0, rate=0):
         if state == TTSPlayer.STATE_SYNTHESIZING:
             hud_state = "synthesizing"
         elif state == TTSPlayer.STATE_PAUSED:
             hud_state = "paused"
         else:
             hud_state = "speaking"
-        self._send({"cmd": "show", "state": hud_state, "text": text or ""})
+        self._send({
+            "cmd": "show",
+            "state": hud_state,
+            "text": text or "",
+            "index": int(index),
+            "total": int(total),
+            "speed": float(speed),
+            "rate": int(rate),
+        })
 
     def show_toast(self, message, icon="ℹ️", duration_ms=2500):
         self._send({
@@ -836,18 +1318,41 @@ class TTSAppWindow:
         self.yellow_color = "#f9e2af"
         self.root.configure(bg=self.bg_color)
 
+        self._config_lock = threading.Lock()
         self.config = load_config()
         self.config["voice"] = normalize_voice(self.config.get("voice"))
+        self.config["rate"] = clamp_rate(self.config.get("rate", 0))
+        self._config_mtime = os.path.getmtime(CONFIG_FILE) if os.path.exists(CONFIG_FILE) else 0.0
+        self._ui_ready = False
+        self._syncing_ui = False
         self.history = load_history()
 
-        self.player = TTSPlayer(on_state_change=self.on_player_state_change)
-        self.hud = FloatingHud(self.root, on_stop=self.player.stop, on_click=self.show_window)
+        self.player = TTSPlayer(
+            on_state_change=self.on_player_state_change,
+            config_provider=self.reload_config_if_changed,
+        )
+        self.player.update_settings(
+            voice=self.config.get("voice"),
+            rate=self.config.get("rate", 0),
+            pitch=self.config.get("pitch", 0),
+            notify=False,
+        )
+        self.hud = FloatingHud(
+            self.root,
+            on_stop=self.player.stop,
+            on_click=self.show_window,
+            on_prev=self.player.prev_sentence,
+            on_next=self.player.next_sentence,
+            on_toggle_pause=self.player.toggle_pause,
+            on_speed_delta=self.adjust_speed,
+        )
         self.tray_sni = None
         self.tray_bus = None
         self.tray_bus_name = None
         self.tray_glib_loop = None
 
         self._build_ui()
+        self._ui_ready = True
         self._start_socket_server()
         self._start_evdev_listener()
         self._start_tray_icon()
@@ -938,6 +1443,21 @@ class TTSAppWindow:
         )
         self.btn_speak_text.pack(side="left", padx=(0, 8))
 
+        self.btn_prev = tk.Button(
+            toolbar,
+            text="⏮️ Prev",
+            font=("Sans", 10, "bold"),
+            bg="#45475a",
+            fg="#cdd6f4",
+            activebackground="#585b70",
+            relief="flat",
+            padx=9,
+            pady=6,
+            cursor="hand2",
+            command=self.player.prev_sentence
+        )
+        self.btn_prev.pack(side="left", padx=(0, 6))
+
         self.btn_pause = tk.Button(
             toolbar,
             text="⏸️ Pause",
@@ -951,7 +1471,22 @@ class TTSAppWindow:
             cursor="hand2",
             command=self.player.toggle_pause
         )
-        self.btn_pause.pack(side="left", padx=(0, 8))
+        self.btn_pause.pack(side="left", padx=(0, 6))
+
+        self.btn_next = tk.Button(
+            toolbar,
+            text="⏭️ Next",
+            font=("Sans", 10, "bold"),
+            bg="#45475a",
+            fg="#cdd6f4",
+            activebackground="#585b70",
+            relief="flat",
+            padx=9,
+            pady=6,
+            cursor="hand2",
+            command=self.player.next_sentence
+        )
+        self.btn_next.pack(side="left", padx=(0, 6))
 
         self.btn_stop = tk.Button(
             toolbar,
@@ -1005,11 +1540,16 @@ class TTSAppWindow:
             relief="flat",
             bd=8
         )
+        self.text_editor.tag_configure("active_sentence", background="#2f334d", foreground="#f5e0dc")
         self.text_editor.pack(fill="both", expand=True)
         self.text_editor.bind("<KeyRelease>", self.update_word_count)
 
-        self.info_lbl = tk.Label(left_box, text="0 words | 0 characters", font=("Sans", 9), bg=self.bg_color, fg="#6c7086")
-        self.info_lbl.pack(anchor="w", pady=(4, 0))
+        info_row = tk.Frame(left_box, bg=self.bg_color)
+        info_row.pack(fill="x", pady=(4, 0))
+        self.info_lbl = tk.Label(info_row, text="0 words | 0 characters", font=("Sans", 9), bg=self.bg_color, fg="#6c7086")
+        self.info_lbl.pack(side="left")
+        self.sentence_lbl = tk.Label(info_row, text="", font=("Sans", 9, "bold"), bg=self.bg_color, fg=self.accent_color)
+        self.sentence_lbl.pack(side="right")
 
         # Right Column: Voice Controls & History
         right_box = tk.Frame(content_frame, bg=self.surface_color, width=280)
@@ -1029,12 +1569,29 @@ class TTSAppWindow:
         self.voice_cb.pack(fill="x", pady=(0, 12))
         self.voice_cb.bind("<<ComboboxSelected>>", self.on_config_change)
 
-        # Speed / Rate Slider
+        # Speed / Rate Slider + quick step buttons
         tk.Label(settings_card, text="⚡ Speech Speed / Rate", font=("Sans", 9, "bold"), bg=self.surface_color, fg="#cdd6f4").pack(anchor="w")
+        rate_header = tk.Frame(settings_card, bg=self.surface_color)
+        rate_header.pack(fill="x", pady=(0, 2))
         init_rate = self.config.get("rate", 0)
-        init_speed = max(0.5, min(2.0, 1.0 + (init_rate / 100.0)))
-        self.rate_val_lbl = tk.Label(settings_card, text=f"{init_rate:+d}% ({init_speed:.2f}x)", font=("Sans", 8), bg=self.surface_color, fg="#a6adc8")
-        self.rate_val_lbl.pack(anchor="w", pady=(0, 2))
+        init_speed = rate_to_speed(init_rate)
+        self.rate_val_lbl = tk.Label(rate_header, text=f"{init_rate:+d}% ({init_speed:.2f}x)", font=("Sans", 8), bg=self.surface_color, fg="#a6adc8")
+        self.rate_val_lbl.pack(side="left")
+
+        for step_lbl, step_delta in (("+0.1x", 10), ("-0.1x", -10)):
+            tk.Button(
+                rate_header,
+                text=step_lbl,
+                font=("Sans", 7, "bold"),
+                bg="#45475a",
+                fg="#cdd6f4",
+                activebackground="#585b70",
+                relief="flat",
+                padx=5,
+                pady=0,
+                cursor="hand2",
+                command=lambda d=step_delta: self.adjust_speed(d),
+            ).pack(side="right", padx=(3, 0))
 
         self.rate_scale = tk.Scale(
             settings_card,
@@ -1113,6 +1670,119 @@ class TTSAppWindow:
         self.hist_listbox.bind("<Double-Button-1>", self.load_history_item)
         self._refresh_history_ui()
 
+    def _save_current_config(self):
+        with self._config_lock:
+            snapshot = self.config.copy()
+        mtime = save_config(snapshot)
+        if mtime is not None:
+            with self._config_lock:
+                self._config_mtime = mtime
+
+    def reload_config_if_changed(self, force=False):
+        """Reload config.json when modified externally (or when forced)."""
+        if not os.path.exists(CONFIG_FILE):
+            with self._config_lock:
+                return self.config.copy()
+        try:
+            mtime = os.path.getmtime(CONFIG_FILE)
+        except OSError:
+            with self._config_lock:
+                return self.config.copy()
+
+        with self._config_lock:
+            if not force and mtime == self._config_mtime:
+                return self.config.copy()
+
+        fresh = load_config()
+        fresh["voice"] = normalize_voice(fresh.get("voice"))
+        fresh["rate"] = clamp_rate(fresh.get("rate", 0))
+        fresh["pitch"] = max(-40, min(40, int(fresh.get("pitch", 0))))
+        with self._config_lock:
+            old_snapshot = self.config.copy()
+            self.config = fresh.copy()
+            self._config_mtime = mtime
+
+        if fresh != old_snapshot:
+            print(
+                f"[TTS] Reloaded config.json: voice='{fresh['voice']}', "
+                f"rate={fresh['rate']:+d}%, pitch={fresh['pitch']:+d}Hz",
+                flush=True,
+            )
+            if self._ui_ready:
+                self.root.after(0, self._sync_ui_from_config)
+        return fresh
+
+    def _sync_ui_from_config(self):
+        if not self._ui_ready:
+            return
+        with self._config_lock:
+            cfg = self.config.copy()
+        self._syncing_ui = True
+        try:
+            voice_id = normalize_voice(cfg.get("voice"))
+            if voice_id in VOICES:
+                self.voice_var.set(VOICES[voice_id])
+            rate = clamp_rate(cfg.get("rate", 0))
+            speed = rate_to_speed(rate)
+            self.rate_scale.set(rate)
+            self.rate_val_lbl.config(text=f"{rate:+d}% ({speed:.2f}x)" if rate != 0 else "0% (1.00x)")
+            pitch = max(-40, min(40, int(cfg.get("pitch", 0))))
+            self.pitch_scale.set(pitch)
+            self.pitch_val_lbl.config(text=f"{pitch:+d}Hz" if pitch != 0 else "0Hz (Normal)")
+            self.hud_var.set(bool(cfg.get("show_hud", True)))
+        finally:
+            self._syncing_ui = False
+
+    def adjust_speed(self, delta_percent):
+        with self._config_lock:
+            cur_rate = self.config.get("rate", 0)
+            new_rate = clamp_rate(cur_rate + int(delta_percent))
+            self.config["rate"] = new_rate
+        self._save_current_config()
+        self._sync_ui_from_config()
+        self.player.update_settings(rate=new_rate, notify=True)
+        return new_rate
+
+    def set_speed_spec(self, spec):
+        """Parse speed spec like '+10', '-10', '+0.1x', '1.5x', or '25' and apply immediately."""
+        s = (spec or "").strip().lower()
+        if not s:
+            return None
+        with self._config_lock:
+            cur_rate = self.config.get("rate", 0)
+        try:
+            if s.endswith("x"):
+                val = float(s[:-1])
+                if s.startswith(("+", "-")):
+                    new_rate = clamp_rate(cur_rate + val * 100.0)
+                else:
+                    new_rate = clamp_rate((val - 1.0) * 100.0)
+            elif s.startswith(("+", "-")):
+                new_rate = clamp_rate(cur_rate + float(s))
+            else:
+                new_rate = clamp_rate(float(s))
+        except ValueError:
+            return None
+        with self._config_lock:
+            self.config["rate"] = new_rate
+        self._save_current_config()
+        self._sync_ui_from_config()
+        self.player.update_settings(rate=new_rate, notify=True)
+        return new_rate
+
+    def _highlight_active_sentence(self, sentence, active):
+        self.text_editor.tag_remove("active_sentence", "1.0", "end")
+        if not active or not sentence:
+            return
+        snippet = sentence.strip()
+        if not snippet:
+            return
+        pos = self.text_editor.search(snippet, "1.0", stopindex="end")
+        if pos:
+            end_pos = f"{pos}+{len(snippet)}c"
+            self.text_editor.tag_add("active_sentence", pos, end_pos)
+            self.text_editor.see(pos)
+
     def update_word_count(self, event=None):
         content = self.text_editor.get("1.0", "end-1c").strip()
         words = len(content.split()) if content else 0
@@ -1120,43 +1790,75 @@ class TTSAppWindow:
         self.info_lbl.config(text=f"{words} words | {chars} characters")
 
     def on_rate_change(self, val):
-        v = int(float(val))
-        speed = max(0.5, min(2.0, 1.0 + (v / 100.0)))
+        v = clamp_rate(val)
+        speed = rate_to_speed(v)
         label = f"{v:+d}% ({speed:.2f}x)" if v != 0 else "0% (1.00x)"
         self.rate_val_lbl.config(text=label)
-        self.config["rate"] = v
-        save_config(self.config)
+        if not self._ui_ready or self._syncing_ui:
+            return
+        with self._config_lock:
+            self.config["rate"] = v
+        self._save_current_config()
+        self.player.update_settings(rate=v, notify=True)
 
     def on_pitch_change(self, val):
-        v = int(float(val))
+        v = max(-40, min(40, int(float(val))))
         label = f"{v:+d}Hz" if v != 0 else "0Hz (Normal)"
         self.pitch_val_lbl.config(text=label)
-        self.config["pitch"] = v
-        save_config(self.config)
+        if not self._ui_ready or self._syncing_ui:
+            return
+        with self._config_lock:
+            self.config["pitch"] = v
+        self._save_current_config()
+        self.player.update_settings(pitch=v, notify=True)
 
     def on_config_change(self, event=None):
+        if not self._ui_ready or self._syncing_ui:
+            return
         selected = self.voice_var.get()
-        self.config["voice"] = VOICE_LABEL_TO_ID.get(selected, normalize_voice(selected))
-        self.config["show_hud"] = self.hud_var.get()
-        save_config(self.config)
+        voice_id = VOICE_LABEL_TO_ID.get(selected, normalize_voice(selected))
+        show_hud = bool(self.hud_var.get())
+        with self._config_lock:
+            self.config["voice"] = voice_id
+            self.config["show_hud"] = show_hud
+        self._save_current_config()
+        self.player.update_settings(voice=voice_id, notify=True)
 
     def on_player_state_change(self, state, extra_info=""):
         def update():
             self._update_tray()
-            if state == TTSPlayer.STATE_PLAYING:
+            status = self.player.get_status()
+            cur_state = status["state"]
+            sentence = status["text"] or extra_info
+            idx = status["index"]
+            total = status["total"]
+            speed = status["speed"]
+            rate = status["rate"]
+            show_hud = self.config.get("show_hud", True)
+
+            if total > 0 and cur_state in (
+                TTSPlayer.STATE_PLAYING, TTSPlayer.STATE_SYNTHESIZING, TTSPlayer.STATE_PAUSED
+            ):
+                self.sentence_lbl.config(text=f"Sentence {idx + 1} / {total}")
+                self._highlight_active_sentence(sentence, True)
+            else:
+                self.sentence_lbl.config(text="")
+                self._highlight_active_sentence("", False)
+
+            if cur_state == TTSPlayer.STATE_PLAYING:
                 self.status_badge.config(text="● Speaking...", fg=self.green_color, bg="#1c3024")
                 self.btn_pause.config(text="⏸️ Pause")
-                if self.config.get("show_hud", True):
-                    self.hud.show(extra_info, state)
-            elif state == TTSPlayer.STATE_SYNTHESIZING:
+                if show_hud:
+                    self.hud.show(sentence, cur_state, index=idx, total=total, speed=speed, rate=rate)
+            elif cur_state == TTSPlayer.STATE_SYNTHESIZING:
                 self.status_badge.config(text="⚡ Synthesizing...", fg=self.yellow_color, bg="#332a18")
-                if self.config.get("show_hud", True):
-                    self.hud.show(extra_info, state)
-            elif state == TTSPlayer.STATE_PAUSED:
+                if show_hud:
+                    self.hud.show(sentence, cur_state, index=idx, total=total, speed=speed, rate=rate)
+            elif cur_state == TTSPlayer.STATE_PAUSED:
                 self.status_badge.config(text="⏸️ Paused", fg="#fab387", bg="#33251a")
                 self.btn_pause.config(text="▶️ Resume")
-                if self.config.get("show_hud", True):
-                    self.hud.show(extra_info, state)
+                if show_hud:
+                    self.hud.show(sentence, cur_state, index=idx, total=total, speed=speed, rate=rate)
             else:
                 self.status_badge.config(text="● Idle", fg="#a6adc8", bg="#24273a")
                 self.btn_pause.config(text="⏸️ Pause")
@@ -1213,11 +1915,12 @@ class TTSAppWindow:
             self.read_clipboard()
 
     def speak_custom_text(self, text):
-        """Load text into editor, save to history, and speak it."""
+        """Load text into editor, save to history, reload config, and speak it."""
         text = text.strip()
         if not text:
             return
 
+        cfg = self.reload_config_if_changed()
         self.text_editor.delete("1.0", "end")
         self.text_editor.insert("1.0", text)
         self.update_word_count()
@@ -1225,9 +1928,9 @@ class TTSAppWindow:
 
         self.player.speak(
             text,
-            voice=normalize_voice(self.config.get("voice")),
-            rate_percent=self.config.get("rate", 0),
-            pitch_hz=self.config.get("pitch", 0)
+            voice=normalize_voice(cfg.get("voice")),
+            rate_percent=cfg.get("rate", 0),
+            pitch_hz=cfg.get("pitch", 0),
         )
 
     def read_clipboard(self):
@@ -1330,6 +2033,31 @@ class TTSAppWindow:
                     elif cmd == "PAUSE":
                         self.root.after(0, self.player.toggle_pause)
                         conn.sendall(b"OK\n")
+                    elif cmd == "NEXT":
+                        self.root.after(0, self.player.next_sentence)
+                        conn.sendall(b"OK\n")
+                    elif cmd == "PREV":
+                        self.root.after(0, self.player.prev_sentence)
+                        conn.sendall(b"OK\n")
+                    elif cmd == "SPEED":
+                        parts = data.split(" ", 1)
+                        if len(parts) > 1:
+                            spec = parts[1].strip()
+                            self.root.after(0, lambda sp=spec: self.set_speed_spec(sp))
+                        conn.sendall(b"OK\n")
+                    elif cmd == "RELOAD":
+                        def _do_reload():
+                            cfg = self.reload_config_if_changed(force=True)
+                            self.player.update_settings(
+                                voice=cfg.get("voice"),
+                                rate=cfg.get("rate"),
+                                pitch=cfg.get("pitch"),
+                                notify=True,
+                            )
+                        self.root.after(0, _do_reload)
+                        conn.sendall(b"OK\n")
+                    elif cmd == "STATUS":
+                        conn.sendall((json.dumps(self.player.get_status()) + "\n").encode("utf-8"))
                     elif cmd == "TOGGLE":
                         self.root.after(0, self.on_tray_click)
                         conn.sendall(b"OK\n")
@@ -1435,19 +2163,19 @@ class TTSAppWindow:
         threading.Thread(target=listener_loop, daemon=True).start()
 
 
-def send_socket_command(cmd):
+def send_socket_command(cmd, return_response=False):
     if not os.path.exists(SOCKET_PATH):
-        return False
+        return None if return_response else False
     try:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(2.0)
         s.connect(SOCKET_PATH)
         s.sendall(f"{cmd}\n".encode("utf-8"))
-        res = s.recv(1024)
+        res = s.recv(65536).decode("utf-8", errors="ignore").strip()
         s.close()
-        return True
+        return res if return_response else True
     except Exception:
-        return False
+        return None if return_response else False
 
 
 def main():
@@ -1465,6 +2193,29 @@ def main():
     elif "--stop" in args:
         if send_socket_command("STOP"):
             sys.exit(0)
+    elif "--pause" in args:
+        if send_socket_command("PAUSE"):
+            sys.exit(0)
+    elif "--next" in args:
+        if send_socket_command("NEXT"):
+            sys.exit(0)
+    elif "--prev" in args:
+        if send_socket_command("PREV"):
+            sys.exit(0)
+    elif "--reload" in args:
+        if send_socket_command("RELOAD"):
+            sys.exit(0)
+    elif "--speed" in args:
+        idx = args.index("--speed")
+        if idx + 1 < len(args):
+            if send_socket_command(f"SPEED {args[idx + 1]}"):
+                sys.exit(0)
+    elif "--status" in args:
+        resp = send_socket_command("STATUS", return_response=True)
+        if resp is not None:
+            print(resp, flush=True)
+            sys.exit(0)
+        sys.exit(1)
     elif "--toggle" in args:
         if send_socket_command("TOGGLE"):
             sys.exit(0)
@@ -1486,16 +2237,27 @@ def main():
     root = tk.Tk()
     app = TTSAppWindow(root, start_minimized=start_minimized)
 
+    shutdown_event = threading.Event()
+
     def _cleanup_and_exit(*_args):
-        app.player.shutdown()
-        try:
-            root.quit()
-        except Exception:
-            pass
+        shutdown_event.set()
+
+    def _poll_shutdown():
+        if shutdown_event.is_set():
+            app.hud.shutdown()
+            app.player.shutdown()
+            try:
+                root.quit()
+                root.destroy()
+            except Exception:
+                pass
+            return
+        root.after(200, _poll_shutdown)
 
     atexit.register(app.player.shutdown)
     signal.signal(signal.SIGTERM, _cleanup_and_exit)
     signal.signal(signal.SIGINT, _cleanup_and_exit)
+    root.after(200, _poll_shutdown)
     root.mainloop()
 
 

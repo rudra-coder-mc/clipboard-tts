@@ -37,12 +37,12 @@ from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo
 
 
 # Canvas dimensions (includes generous margin for soft ambient shadow & slide)
-CANVAS_W = 580
+CANVAS_W = 740
 CANVAS_H = 112
 PILL_H = 48
 BASE_TOP_Y = 20  # resting Y inside canvas (room for shadow + spring overshoot)
-MIN_PILL_W = 240
-MAX_PILL_W = 510
+MIN_PILL_W = 450
+MAX_PILL_W = 680
 
 
 def _clamp(v, lo=0.0, hi=1.0):
@@ -180,9 +180,17 @@ class DynamicIslandTTS:
         click.connect("pressed", self._on_click)
         self.area.add_controller(click)
 
+        scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
+        scroll.connect("scroll", self._on_scroll)
+        self.area.add_controller(scroll)
+
         # Animation & state variables
         self.state = "idle"
         self.text = ""
+        self.index = 0
+        self.total = 0
+        self.speed = 1.0
+        self.rate = 0
         self.toast_kind = "info"
         self.visible = False
         self.closing = False
@@ -193,29 +201,40 @@ class DynamicIslandTTS:
         self.last_frame = 0.0
         self.phase = 0.0
 
-        self.cur_w = 290.0
-        self.target_w = 290.0
+        self.cur_w = 460.0
+        self.target_w = 460.0
         self.cur_color = STATE_COLORS["speaking"]
         self.target_color = STATE_COLORS["speaking"]
         self.cur_alpha = 0.0
         self.cur_y = BASE_TOP_Y - 28.0
         self.wave_amp = 0.0  # smoothly ramps between 0 (paused) and 1 (speaking)
 
-        self.hover_stop = False
-        self.hover_stop_t = 0.0
+        self.hover_btn = None
+        self.hover_t = {
+            "prev": 0.0,
+            "play_pause": 0.0,
+            "next": 0.0,
+            "speed_down": 0.0,
+            "speed_up": 0.0,
+            "stop": 0.0,
+        }
         self.hover_pill = False
-        self.stop_rect = None  # (x, y, w, h) in canvas coordinates
+        self.btn_rects = {}  # name -> (x, y, w, h) in canvas coordinates
+        self.speed_rect = None
         self.pill_rect = (0, 0, 0, 0)
         self._last_region = None
+        self._pointer_x = 0.0
+        self._pointer_y = 0.0
 
         self.hide_timer_id = None
         self.tick_id = None
 
         # Pre-built font descriptions
         self.font_main = _make_font_desc(13.0, Pango.Weight.SEMIBOLD)
-        self.font_sub = _make_font_desc(12.8, Pango.Weight.MEDIUM)
-        self.font_badge = _make_font_desc(10.5, Pango.Weight.BOLD)
-        self.font_btn = _make_font_desc(11.0, Pango.Weight.SEMIBOLD)
+        self.font_sub = _make_font_desc(12.2, Pango.Weight.MEDIUM)
+        self.font_badge = _make_font_desc(10.0, Pango.Weight.BOLD)
+        self.font_btn = _make_font_desc(10.8, Pango.Weight.SEMIBOLD)
+        self.font_speed = _make_font_desc(10.5, Pango.Weight.BOLD)
 
         # Measure helper context
         self._dummy_surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1)
@@ -228,22 +247,39 @@ class DynamicIslandTTS:
         w, h = layout.get_pixel_size()
         return w, h
 
+    def _controls_cluster_width(self):
+        # prev(26) + gap(2) + play_pause(28) + gap(2) + next(26) + gap(6) + speed(76) + gap(6) + stop(28)
+        return 200.0
+
     def _compute_target_width(self):
+        ctrl_w = self._controls_cluster_width()
         if self.state == "synthesizing":
             tw, _ = self._measure_text("Preparing voice…", self.font_main)
-            return max(260.0, min(MAX_PILL_W, 50 + tw + 18 + 64 + 14))
+            badge_w = 0.0
+            if self.total > 1:
+                bw, _ = self._measure_text(f"{self.index + 1}/{self.total}", self.font_badge)
+                badge_w = bw + 18.0
+            return max(MIN_PILL_W, min(MAX_PILL_W, 48 + badge_w + tw + 14 + ctrl_w + 12))
         elif self.state == "speaking":
             snippet = _clean_snippet(self.text, 44) or "Speaking…"
             tw, _ = self._measure_text(snippet, self.font_sub)
-            return max(290.0, min(MAX_PILL_W, 62 + tw + 18 + 62 + 16))
+            badge_w = 0.0
+            if self.total > 1:
+                bw, _ = self._measure_text(f"{self.index + 1}/{self.total}", self.font_badge)
+                badge_w = bw + 18.0
+            return max(MIN_PILL_W, min(MAX_PILL_W, 60 + badge_w + tw + 14 + ctrl_w + 12))
         elif self.state == "paused":
-            snippet = _clean_snippet(self.text, 38)
+            snippet = _clean_snippet(self.text, 34)
             bw, _ = self._measure_text("Paused", self.font_badge)
             tw, _ = self._measure_text(snippet, self.font_sub)
-            content = (bw + 14) + (9 + tw if snippet else 0)
-            return max(280.0, min(MAX_PILL_W, 46 + content + 18 + 62 + 16))
+            cnt_w = 0.0
+            if self.total > 1:
+                cw, _ = self._measure_text(f"{self.index + 1}/{self.total}", self.font_badge)
+                cnt_w = cw + 16.0
+            content = (bw + 14) + cnt_w + (8 + tw if snippet else 0)
+            return max(MIN_PILL_W, min(MAX_PILL_W, 46 + content + 14 + ctrl_w + 12))
         else:  # toast
-            msg = _clean_snippet(self.text, 54)
+            msg = _clean_snippet(self.text, 60)
             tw, _ = self._measure_text(msg, self.font_main)
             return max(230.0, min(MAX_PILL_W, 48 + tw + 24))
 
@@ -283,16 +319,21 @@ class DynamicIslandTTS:
         except Exception:
             pass
 
+    def _hit_button(self, x, y, pad=1):
+        for name, rect in self.btn_rects.items():
+            bx, by, bw, bh = rect
+            if bx - pad <= x <= bx + bw + pad and by - pad <= y <= by + bh + pad:
+                return name
+        return None
+
     def _on_motion(self, _ctrl, x, y):
+        self._pointer_x = x
+        self._pointer_y = y
         self.hover_pill = (
             self.pill_rect[0] <= x <= self.pill_rect[0] + self.pill_rect[2]
             and self.pill_rect[1] <= y <= self.pill_rect[1] + self.pill_rect[3]
         )
-        if self.stop_rect:
-            sx, sy, sw, sh = self.stop_rect
-            self.hover_stop = sx <= x <= sx + sw and sy <= y <= sy + sh
-        else:
-            self.hover_stop = False
+        self.hover_btn = self._hit_button(x, y, pad=0)
 
         if self.hover_pill:
             self.area.set_cursor_from_name("pointer")
@@ -301,29 +342,61 @@ class DynamicIslandTTS:
 
     def _on_leave(self, _ctrl):
         self.hover_pill = False
-        self.hover_stop = False
+        self.hover_btn = None
         self.area.set_cursor_from_name("default")
+
+    def _on_scroll(self, _ctrl, _dx, dy):
+        if self.closing or not self.visible or self.state == "toast":
+            return False
+        if not self.hover_pill:
+            return False
+        # Scrolling up speeds up (+5%), scrolling down slows down (-5%).
+        delta = 5 if dy < 0 else (-5 if dy > 0 else 0)
+        if delta:
+            _emit_event("speed_delta", delta=delta)
+            return True
+        return False
 
     def _on_click(self, _gesture, _n_press, x, y):
         if self.closing or not self.visible:
             return
-        if self.stop_rect:
-            sx, sy, sw, sh = self.stop_rect
-            if sx - 4 <= x <= sx + sw + 4 and sy - 4 <= y <= sy + sh + 4:
-                _emit_event("stop")
-                return
+        hit = self._hit_button(x, y, pad=2)
+        if hit == "stop":
+            _emit_event("stop")
+            return
+        elif hit == "prev":
+            if self.total >= 1:
+                _emit_event("prev")
+            return
+        elif hit == "next":
+            if self.total > 0 and self.index < self.total - 1:
+                _emit_event("next")
+            return
+        elif hit == "play_pause":
+            _emit_event("toggle_pause")
+            return
+        elif hit == "speed_down":
+            _emit_event("speed_delta", delta=-10)
+            return
+        elif hit == "speed_up":
+            _emit_event("speed_delta", delta=10)
+            return
         if (
             self.pill_rect[0] <= x <= self.pill_rect[0] + self.pill_rect[2]
             and self.pill_rect[1] <= y <= self.pill_rect[1] + self.pill_rect[3]
         ):
             _emit_event("click")
 
-    def show_state(self, state, text="", icon=""):
+    def show_state(self, state, text="", icon="", index=0, total=0, speed=1.0, rate=0):
         self._cancel_hide_timer()
         now = time.monotonic()
 
         self.state = state
         self.text = text or ""
+        self.index = max(0, int(index))
+        self.total = max(0, int(total))
+        self.speed = float(speed) if speed else 1.0
+        self.rate = int(rate)
         self.state_start = now
 
         if state == "toast":
@@ -348,7 +421,7 @@ class DynamicIslandTTS:
             self.closing = False
             self.show_start = now
             if was_closed:
-                self.cur_w = max(MIN_PILL_W * 0.85, new_w * 0.86)
+                self.cur_w = max(MIN_PILL_W * 0.85, new_w * 0.88)
                 self.cur_color = self.target_color
                 self.cur_alpha = 0.0
                 self.cur_y = BASE_TOP_Y - 26.0
@@ -377,7 +450,7 @@ class DynamicIslandTTS:
             return
         self.closing = True
         self.hide_start = time.monotonic()
-        self.hover_stop = False
+        self.hover_btn = None
         self.hover_pill = False
         self._ensure_ticking()
 
@@ -393,9 +466,11 @@ class DynamicIslandTTS:
         self.cur_w = _lerp(self.cur_w, self.target_w, w_rate)
         self.cur_color = _lerp_rgb(self.cur_color, self.target_color, c_rate)
 
-        # Hover transition for Stop button
-        hover_target = 1.0 if self.hover_stop else 0.0
-        self.hover_stop_t = _lerp(self.hover_stop_t, hover_target, 1.0 - math.exp(-dt * 18.0))
+        # Hover transitions for all buttons
+        h_rate = 1.0 - math.exp(-dt * 18.0)
+        for name in self.hover_t:
+            target = 1.0 if self.hover_btn == name else 0.0
+            self.hover_t[name] = _lerp(self.hover_t[name], target, h_rate)
 
         # Wave amplitude target
         amp_target = 1.0 if self.state == "speaking" else 0.0
@@ -601,53 +676,202 @@ class DynamicIslandTTS:
             _rounded_rect(cr, cx - 1.15, cy - 1.2, 2.3, 6.2, 1.1)
             cr.fill()
 
-    def _draw_stop_button(self, cr, right_edge, cy, alpha):
-        bw, bh = 62.0, 28.0
-        bx = right_edge - bw
-        by = cy - bh / 2.0
-        r = bh / 2.0
-        ht = self.hover_stop_t
-
-        # Background fill smoothly transitions on hover
-        fill_r = _lerp(1.0, 1.0, ht)
-        fill_g = _lerp(1.0, 0.27, ht)
-        fill_b = _lerp(1.0, 0.24, ht)
-        fill_a = _lerp(0.08, 0.90, ht) * alpha
-        _rounded_rect(cr, bx, by, bw, bh, r)
-        cr.set_source_rgba(fill_r, fill_g, fill_b, fill_a)
+    def _draw_counter_chip(self, cr, x, cy, text, alpha, color):
+        tw, _ = self._measure_text(text, self.font_badge)
+        cw = tw + 12.0
+        ch = 20.0
+        _rounded_rect(cr, x, cy - ch / 2.0, cw, ch, ch / 2.0)
+        cr.set_source_rgba(color[0], color[1], color[2], 0.14 * alpha)
         cr.fill()
-
-        # Subtle hairline ring
-        br = _lerp(1.0, 1.0, ht)
-        bg = _lerp(1.0, 0.45, ht)
-        bb = _lerp(1.0, 0.42, ht)
-        ba = _lerp(0.14, 0.85, ht) * alpha
-        _rounded_rect(cr, bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, r - 0.5)
-        cr.set_source_rgba(br, bg, bb, ba)
-        cr.set_line_width(1.0)
+        _rounded_rect(cr, x + 0.5, cy - ch / 2.0 + 0.5, cw - 1.0, ch - 1.0, ch / 2.0 - 0.5)
+        cr.set_source_rgba(color[0], color[1], color[2], 0.25 * alpha)
+        cr.set_line_width(0.8)
         cr.stroke()
-
-        # Crisp stop square
-        sq_s = 7.4
-        sq_x = bx + 12.0
-        sq_y = cy - sq_s / 2.0
-        sq_rgb = _lerp_rgb((1.0, 0.44, 0.42), (1.0, 1.0, 1.0), ht)
-        _rounded_rect(cr, sq_x, sq_y, sq_s, sq_s, 1.8)
-        cr.set_source_rgba(sq_rgb[0], sq_rgb[1], sq_rgb[2], 0.98 * alpha)
-        cr.fill()
-
-        # "Stop" label
-        txt_rgb = _lerp_rgb((0.92, 0.93, 0.97), (1.0, 1.0, 1.0), ht)
         self._draw_text(
             cr,
-            "Stop",
-            sq_x + sq_s + 6.0,
+            text,
+            x + 6.0,
             cy,
-            self.font_btn,
-            (txt_rgb[0], txt_rgb[1], txt_rgb[2], 0.95 * alpha),
+            self.font_badge,
+            (0.88, 0.91, 0.97, 0.90 * alpha),
         )
-        self.stop_rect = (bx, by, bw, bh)
-        return bx
+        return x + cw
+
+    def _draw_circle_btn(self, cr, bx, cy, size, ht, alpha, enabled=True, tint_rgb=(1.0, 1.0, 1.0)):
+        by = cy - size / 2.0
+        r = size / 2.0
+        fill_a = (_lerp(0.06, 0.22, ht) if enabled else 0.03) * alpha
+        _rounded_rect(cr, bx, by, size, size, r)
+        cr.set_source_rgba(tint_rgb[0], tint_rgb[1], tint_rgb[2], fill_a)
+        cr.fill()
+        if ht > 0.02 and enabled:
+            _rounded_rect(cr, bx + 0.5, by + 0.5, size - 1.0, size - 1.0, r - 0.5)
+            cr.set_source_rgba(tint_rgb[0], tint_rgb[1], tint_rgb[2], 0.30 * ht * alpha)
+            cr.set_line_width(0.9)
+            cr.stroke()
+        return bx + size / 2.0, (bx, by, size, size)
+
+    def _draw_skip_icon(self, cr, cx, cy, direction, rgba):
+        """direction=-1 for prev (|<), +1 for next (>|)."""
+        cr.set_source_rgba(*rgba)
+        if direction < 0:
+            # Vertical bar on left
+            _rounded_rect(cr, cx - 5.2, cy - 4.8, 1.9, 9.6, 0.9)
+            cr.fill()
+            # Left-pointing triangle
+            cr.new_path()
+            cr.move_to(cx - 2.3, cy)
+            cr.line_to(cx + 4.8, cy - 4.8)
+            cr.line_to(cx + 4.8, cy + 4.8)
+            cr.close_path()
+            cr.fill()
+        else:
+            # Right-pointing triangle
+            cr.new_path()
+            cr.move_to(cx + 2.3, cy)
+            cr.line_to(cx - 4.8, cy - 4.8)
+            cr.line_to(cx - 4.8, cy + 4.8)
+            cr.close_path()
+            cr.fill()
+            # Vertical bar on right
+            _rounded_rect(cr, cx + 3.3, cy - 4.8, 1.9, 9.6, 0.9)
+            cr.fill()
+
+    def _draw_play_pause_icon(self, cr, cx, cy, show_play, rgba):
+        cr.set_source_rgba(*rgba)
+        if show_play:
+            cr.new_path()
+            cr.move_to(cx - 3.6, cy - 5.2)
+            cr.line_to(cx + 5.2, cy)
+            cr.line_to(cx - 3.6, cy + 5.2)
+            cr.close_path()
+            cr.fill()
+        else:
+            _rounded_rect(cr, cx - 4.2, cy - 4.8, 2.8, 9.6, 1.1)
+            cr.fill()
+            _rounded_rect(cr, cx + 1.4, cy - 4.8, 2.8, 9.6, 1.1)
+            cr.fill()
+
+    def _draw_controls(self, cr, right_edge, cy, alpha):
+        """Draw Prev, Play/Pause, Next, Speed (- 1.4x +), and Stop controls right-to-left."""
+        self.btn_rects = {}
+
+        # 1. Stop button (28x28 circular, turns red on hover)
+        stop_s = 28.0
+        stop_x = right_edge - stop_s
+        stop_y = cy - stop_s / 2.0
+        ht = self.hover_t["stop"]
+        fill_r = 1.0
+        fill_g = _lerp(1.0, 0.27, ht)
+        fill_b = _lerp(1.0, 0.24, ht)
+        fill_a = _lerp(0.08, 0.92, ht) * alpha
+        _rounded_rect(cr, stop_x, stop_y, stop_s, stop_s, stop_s / 2.0)
+        cr.set_source_rgba(fill_r, fill_g, fill_b, fill_a)
+        cr.fill()
+        _rounded_rect(cr, stop_x + 0.5, stop_y + 0.5, stop_s - 1.0, stop_s - 1.0, stop_s / 2.0 - 0.5)
+        cr.set_source_rgba(1.0, _lerp(1.0, 0.45, ht), _lerp(1.0, 0.42, ht), _lerp(0.14, 0.85, ht) * alpha)
+        cr.set_line_width(0.9)
+        cr.stroke()
+        sq_s = 8.4
+        sq_rgb = _lerp_rgb((1.0, 0.44, 0.42), (1.0, 1.0, 1.0), ht)
+        _rounded_rect(cr, stop_x + (stop_s - sq_s) / 2.0, cy - sq_s / 2.0, sq_s, sq_s, 2.0)
+        cr.set_source_rgba(sq_rgb[0], sq_rgb[1], sq_rgb[2], 0.98 * alpha)
+        cr.fill()
+        self.btn_rects["stop"] = (stop_x, stop_y, stop_s, stop_s)
+
+        # 2. Speed stepper pill: [ -  1.4x  + ]
+        sp_w, sp_h = 76.0, 26.0
+        sp_x = stop_x - 6.0 - sp_w
+        sp_y = cy - sp_h / 2.0
+        _rounded_rect(cr, sp_x, sp_y, sp_w, sp_h, sp_h / 2.0)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.07 * alpha)
+        cr.fill()
+        _rounded_rect(cr, sp_x + 0.5, sp_y + 0.5, sp_w - 1.0, sp_h - 1.0, sp_h / 2.0 - 0.5)
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.14 * alpha)
+        cr.set_line_width(0.9)
+        cr.stroke()
+
+        btn_part_w = 21.0
+        # Left '-' hover highlight
+        can_slower = self.rate > -40
+        hd = self.hover_t["speed_down"]
+        if hd > 0.02 and can_slower:
+            _rounded_rect(cr, sp_x + 1.0, sp_y + 1.0, btn_part_w, sp_h - 2.0, (sp_h - 2.0) / 2.0)
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.20 * hd * alpha)
+            cr.fill()
+        # Right '+' hover highlight
+        can_faster = self.rate < 80
+        hu = self.hover_t["speed_up"]
+        if hu > 0.02 and can_faster:
+            _rounded_rect(cr, sp_x + sp_w - btn_part_w - 1.0, sp_y + 1.0, btn_part_w, sp_h - 2.0, (sp_h - 2.0) / 2.0)
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.20 * hu * alpha)
+            cr.fill()
+
+        # Draw '-' glyph
+        m_a = (0.92 if can_slower else 0.30) * alpha
+        cr.set_source_rgba(0.92, 0.94, 0.98, m_a)
+        _rounded_rect(cr, sp_x + 7.5, cy - 0.85, 7.0, 1.7, 0.8)
+        cr.fill()
+
+        # Draw '+' glyph
+        p_a = (0.92 if can_faster else 0.30) * alpha
+        cr.set_source_rgba(0.92, 0.94, 0.98, p_a)
+        px_c = sp_x + sp_w - 11.0
+        _rounded_rect(cr, px_c - 3.5, cy - 0.85, 7.0, 1.7, 0.8)
+        cr.fill()
+        _rounded_rect(cr, px_c - 0.85, cy - 3.5, 1.7, 7.0, 0.8)
+        cr.fill()
+
+        # Speed value text centered
+        sp_label = f"{self.speed:.1f}x"
+        if abs(self.speed * 10 - round(self.speed * 10)) > 0.01:
+            sp_label = f"{self.speed:.2f}x"
+        lw, _ = self._measure_text(sp_label, self.font_speed)
+        self._draw_text(
+            cr,
+            sp_label,
+            sp_x + (sp_w - lw) / 2.0,
+            cy,
+            self.font_speed,
+            (0.96, 0.97, 1.0, 0.95 * alpha),
+        )
+        self.speed_rect = (sp_x, sp_y, sp_w, sp_h)
+        self.btn_rects["speed_down"] = (sp_x, sp_y, btn_part_w + 3.0, sp_h)
+        self.btn_rects["speed_up"] = (sp_x + sp_w - btn_part_w - 3.0, sp_y, btn_part_w + 3.0, sp_h)
+
+        # 3. Next sentence button (26x26)
+        next_enabled = self.total > 0 and self.index < self.total - 1
+        next_x = sp_x - 6.0 - 26.0
+        ncx, nrect = self._draw_circle_btn(
+            cr, next_x, cy, 26.0, self.hover_t["next"], alpha, enabled=next_enabled
+        )
+        self._draw_skip_icon(
+            cr, ncx, cy, +1, (0.94, 0.96, 1.0, (0.92 if next_enabled else 0.30) * alpha)
+        )
+        self.btn_rects["next"] = nrect
+
+        # 4. Play / Pause toggle button (28x28)
+        pp_x = next_x - 2.0 - 28.0
+        pcx, prect = self._draw_circle_btn(
+            cr, pp_x, cy, 28.0, self.hover_t["play_pause"], alpha, enabled=True, tint_rgb=self.cur_color
+        )
+        self._draw_play_pause_icon(
+            cr, pcx, cy, show_play=(self.state == "paused"), rgba=(0.97, 0.98, 1.0, 0.96 * alpha)
+        )
+        self.btn_rects["play_pause"] = prect
+
+        # 5. Previous sentence button (26x26)
+        prev_enabled = self.total >= 1
+        prev_x = pp_x - 2.0 - 26.0
+        bcx, brect = self._draw_circle_btn(
+            cr, prev_x, cy, 26.0, self.hover_t["prev"], alpha, enabled=prev_enabled
+        )
+        self._draw_skip_icon(
+            cr, bcx, cy, -1, (0.94, 0.96, 1.0, (0.92 if prev_enabled else 0.30) * alpha)
+        )
+        self.btn_rects["prev"] = brect
+
+        return prev_x
 
     def _on_draw(self, _area, cr, width, height):
         cr.set_operator(cairo.OPERATOR_CLEAR)
@@ -656,7 +880,8 @@ class DynamicIslandTTS:
 
         alpha = _clamp(self.cur_alpha)
         if alpha <= 0.005:
-            self.stop_rect = None
+            self.btn_rects = {}
+            self.speed_rect = None
             return
 
         pw = self.cur_w
@@ -674,10 +899,14 @@ class DynamicIslandTTS:
 
         if self.state == "synthesizing":
             self._draw_synth_orb(cr, px + 26, cy, alpha, color)
-            stop_x = self._draw_stop_button(cr, px + pw - 10, cy, alpha)
+            ctrl_left = self._draw_controls(cr, px + pw - 10, cy, alpha)
+            text_x = px + 46
+            if self.total > 1:
+                text_x = self._draw_counter_chip(
+                    cr, text_x, cy, f"{self.index + 1}/{self.total}", alpha, color
+                ) + 8.0
             dots = "." * (int(self.phase * 2.4) % 4)
-            text_x = px + 48
-            max_tw = max(40, stop_x - 10 - text_x)
+            max_tw = max(40, ctrl_left - 10 - text_x)
             self._draw_text(
                 cr,
                 f"Preparing voice{dots}",
@@ -690,10 +919,14 @@ class DynamicIslandTTS:
 
         elif self.state == "speaking":
             self._draw_neural_wave(cr, px + 34, cy, alpha, color)
-            stop_x = self._draw_stop_button(cr, px + pw - 10, cy, alpha)
-            snippet = _clean_snippet(self.text, 44) or "Speaking…"
-            text_x = px + 62
-            max_tw = max(40, stop_x - 12 - text_x + 4)
+            ctrl_left = self._draw_controls(cr, px + pw - 10, cy, alpha)
+            text_x = px + 60
+            if self.total > 1:
+                text_x = self._draw_counter_chip(
+                    cr, text_x, cy, f"{self.index + 1}/{self.total}", alpha, color
+                ) + 8.0
+            snippet = _clean_snippet(self.text, 48) or "Speaking…"
+            max_tw = max(40, ctrl_left - 10 - text_x)
             self._draw_text(
                 cr,
                 snippet,
@@ -706,22 +939,26 @@ class DynamicIslandTTS:
 
         elif self.state == "paused":
             self._draw_pause_icon(cr, px + 26, cy, alpha, color)
-            stop_x = self._draw_stop_button(cr, px + pw - 10, cy, alpha)
+            ctrl_left = self._draw_controls(cr, px + pw - 10, cy, alpha)
 
             # Warm "Paused" chip
             bw, _ = self._measure_text("Paused", self.font_badge)
             chip_x = px + 46
-            chip_w = bw + 14
-            chip_h = 22
+            chip_w = bw + 12
+            chip_h = 20
             _rounded_rect(cr, chip_x, cy - chip_h / 2.0, chip_w, chip_h, chip_h / 2.0)
             cr.set_source_rgba(color[0], color[1], color[2], 0.20 * alpha)
             cr.fill()
-            self._draw_text(cr, "Paused", chip_x + 7, cy, self.font_badge, (color[0], color[1], color[2], 0.98 * alpha))
+            self._draw_text(cr, "Paused", chip_x + 6, cy, self.font_badge, (color[0], color[1], color[2], 0.98 * alpha))
 
+            tx = chip_x + chip_w + 6
+            if self.total > 1:
+                tx = self._draw_counter_chip(
+                    cr, tx, cy, f"{self.index + 1}/{self.total}", alpha, color
+                ) + 8.0
             snippet = _clean_snippet(self.text, 38)
             if snippet:
-                tx = chip_x + chip_w + 9
-                max_tw = max(20, stop_x - 12 - tx + 4)
+                max_tw = max(20, ctrl_left - 10 - tx)
                 if max_tw > 30:
                     self._draw_text(
                         cr,
@@ -734,9 +971,10 @@ class DynamicIslandTTS:
                     )
 
         else:  # toast
-            self.stop_rect = None
+            self.btn_rects = {}
+            self.speed_rect = None
             self._draw_toast_icon(cr, px + 26, cy, alpha, color)
-            msg = _clean_snippet(self.text, 54)
+            msg = _clean_snippet(self.text, 60)
             text_x = px + 46
             max_tw = max(40, px + pw - 20 - text_x)
             self._draw_text(
@@ -763,7 +1001,16 @@ def _start_stdin_reader(hud, app):
                     continue
                 cmd = msg.get("cmd")
                 if cmd == "show":
-                    GLib.idle_add(hud.show_state, msg.get("state", "speaking"), msg.get("text", ""), msg.get("icon", ""))
+                    GLib.idle_add(
+                        hud.show_state,
+                        msg.get("state", "speaking"),
+                        msg.get("text", ""),
+                        msg.get("icon", ""),
+                        msg.get("index", 0),
+                        msg.get("total", 0),
+                        msg.get("speed", 1.0),
+                        msg.get("rate", 0),
+                    )
                 elif cmd == "toast":
                     GLib.idle_add(
                         hud.show_toast,
@@ -800,11 +1047,11 @@ def main():
             if state == "toast":
                 hud.show_toast("Clipboard is empty! Copy text with Ctrl+C first.", "warning", 4000)
             elif state == "synthesizing":
-                hud.show_state("synthesizing", "Preparing voice")
+                hud.show_state("synthesizing", "Preparing voice", index=0, total=5, speed=1.4, rate=40)
             elif state == "paused":
-                hud.show_state("paused", "The quick brown fox jumps over the lazy dog.")
+                hud.show_state("paused", "The quick brown fox jumps over the lazy dog.", index=1, total=5, speed=1.4, rate=40)
             else:
-                hud.show_state("speaking", "Reading your clipboard aloud with Kokoro neural voice.")
+                hud.show_state("speaking", "Reading your clipboard aloud with Kokoro neural voice.", index=1, total=5, speed=1.4, rate=40)
             GLib.timeout_add(4500, gtk_app.quit)
         else:
             _start_stdin_reader(hud, gtk_app)
