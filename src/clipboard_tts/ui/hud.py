@@ -7,11 +7,8 @@ Never steals keyboard focus (KeyboardMode.NONE).
 """
 
 import ctypes
-import json
 import math
-import os
 import sys
-import threading
 import time
 import traceback
 
@@ -36,6 +33,17 @@ except (ValueError, ImportError):
 
 from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo
 
+from clipboard_tts.ui.hud_common import clamp as _clamp
+from clipboard_tts.ui.hud_common import clean_snippet as _clean_snippet
+from clipboard_tts.ui.hud_common import ease_in_cubic as _ease_in_cubic
+from clipboard_tts.ui.hud_common import ease_out_back as _ease_out_back
+from clipboard_tts.ui.hud_common import ease_out_cubic as _ease_out_cubic
+from clipboard_tts.ui.hud_common import emit_event as _emit_event
+from clipboard_tts.ui.hud_common import lerp as _lerp
+from clipboard_tts.ui.hud_common import lerp_rgb as _lerp_rgb
+from clipboard_tts.ui.hud_common import make_font_desc as _make_font_desc
+from clipboard_tts.ui.hud_common import rounded_rect as _rounded_rect
+from clipboard_tts.ui.hud_common import start_json_stdin_reader
 
 # Canvas dimensions (includes generous margin for soft ambient shadow & slide)
 CANVAS_W = 540
@@ -47,57 +55,6 @@ MIN_PILL_W = 240.0
 MAX_PILL_W = 480.0
 
 
-def _clamp(v, lo=0.0, hi=1.0):
-    return lo if v < lo else (hi if v > hi else v)
-
-
-def _ease_out_cubic(t):
-    t = _clamp(t)
-    return 1.0 - (1.0 - t) ** 3
-
-
-def _ease_in_cubic(t):
-    t = _clamp(t)
-    return t ** 3
-
-
-def _ease_out_back(t, overshoot=1.35):
-    t = _clamp(t)
-    c1 = overshoot
-    c3 = c1 + 1.0
-    return 1.0 + c3 * ((t - 1.0) ** 3) + c1 * ((t - 1.0) ** 2)
-
-
-def _lerp(a, b, t):
-    return a + (b - a) * t
-
-
-def _lerp_rgb(c1, c2, t):
-    return (
-        _lerp(c1[0], c2[0], t),
-        _lerp(c1[1], c2[1], t),
-        _lerp(c1[2], c2[2], t),
-    )
-
-
-def _rounded_rect(cr, x, y, w, h, r):
-    r = max(0.0, min(r, w / 2.0, h / 2.0))
-    cr.new_sub_path()
-    cr.arc(x + w - r, y + r, r, -math.pi / 2.0, 0.0)
-    cr.arc(x + w - r, y + h - r, r, 0.0, math.pi / 2.0)
-    cr.arc(x + r, y + h - r, r, math.pi / 2.0, math.pi)
-    cr.arc(x + r, y + r, r, math.pi, 1.5 * math.pi)
-    cr.close_path()
-
-
-def _emit_event(event_name, **extra):
-    payload = {"event": event_name}
-    payload.update(extra)
-    try:
-        sys.stdout.write(json.dumps(payload) + "\n")
-        sys.stdout.flush()
-    except Exception:
-        pass
 
 
 # Apple-inspired semantic colors (0..1 RGB)
@@ -113,19 +70,6 @@ STATE_COLORS = {
 SPEAK_SECONDARY = (0.28, 0.90, 0.62)     # emerald gradient accent
 
 
-def _clean_snippet(text, max_chars=46):
-    s = " ".join((text or "").replace("\r", " ").replace("\n", " ").split())
-    if len(s) > max_chars:
-        s = s[: max_chars - 1].rstrip() + "…"
-    return s
-
-
-def _make_font_desc(size_pt, weight=Pango.Weight.MEDIUM):
-    desc = Pango.FontDescription()
-    desc.set_family("Adwaita Sans, Cantarell, Noto Sans, Sans")
-    desc.set_weight(weight)
-    desc.set_absolute_size(size_pt * Pango.SCALE)
-    return desc
 
 
 class DynamicIslandTTS:
@@ -919,48 +863,34 @@ class DynamicIslandTTS:
 
 
 def _start_stdin_reader(hud, app):
-    def reader():
-        try:
-            for line in sys.stdin:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    msg = json.loads(line)
-                except Exception:
-                    continue
-                cmd = msg.get("cmd")
-                if cmd == "show":
-                    GLib.idle_add(
-                        hud.show_state,
-                        msg.get("state", "speaking"),
-                        msg.get("text", ""),
-                        msg.get("icon", ""),
-                        msg.get("index", 0),
-                        msg.get("total", 0),
-                        msg.get("speed", 1.0),
-                        msg.get("rate", 0),
-                    )
-                elif cmd == "toast":
-                    GLib.idle_add(
-                        hud.show_toast,
-                        msg.get("text", ""),
-                        msg.get("icon", ""),
-                        msg.get("duration_ms", 2500),
-                    )
-                elif cmd == "hide":
-                    GLib.idle_add(hud.hide)
-                elif cmd == "quit":
-                    GLib.idle_add(app.quit)
-                    return
-        except Exception:
-            pass
-        # Parent exited / stdin closed
-        GLib.idle_add(app.quit)
+    def on_message(msg):
+        cmd = msg.get("cmd")
+        if cmd == "show":
+            GLib.idle_add(
+                hud.show_state,
+                msg.get("state", "speaking"),
+                msg.get("text", ""),
+                msg.get("icon", ""),
+                msg.get("index", 0),
+                msg.get("total", 0),
+                msg.get("speed", 1.0),
+                msg.get("rate", 0),
+            )
+        elif cmd == "toast":
+            GLib.idle_add(
+                hud.show_toast,
+                msg.get("text", ""),
+                msg.get("icon", ""),
+                msg.get("duration_ms", 2500),
+            )
+        elif cmd == "hide":
+            GLib.idle_add(hud.hide)
+        elif cmd == "quit":
+            GLib.idle_add(app.quit)
+            return True
+        return False
 
-    t = threading.Thread(target=reader, daemon=True)
-    t.start()
-
+    start_json_stdin_reader(on_message, app.quit)
 
 def main():
     demo = "--demo" in sys.argv

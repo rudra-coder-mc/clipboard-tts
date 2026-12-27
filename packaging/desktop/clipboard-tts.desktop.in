@@ -1,0 +1,28 @@
+[Desktop Entry]
+Type=Application
+Name=Text-to-Speech & Voice Reader (AI TTS)
+GenericName=Text to Voice Reader
+Comment=High-quality neural text-to-speech reader for copied clipboard text and notes
+Exec=env PYTHONPATH=@APP_DIR@/src /usr/bin/python3 -m clipboard_tts
+Icon=clipboard-tts
+StartupWMClass=io.github.clipboardtts
+Terminal=false
+Categories=Utility;Audio;Office;Accessibility;
+Keywords=tts;text to speech;voice;speech;read aloud;speak;clipboard;audio;reader;notes;
+StartupNotify=false
+Actions=SpeakClipboard;OpenReader;StopPlayback;
+
+[Desktop Action SpeakClipboard]
+Name=Read Copied Text Aloud (Super + S)
+Exec=@APP_DIR@/speak_clipboard.sh
+Icon=media-playback-start
+
+[Desktop Action OpenReader]
+Name=Open Voice Reader & Text Box
+Exec=env PYTHONPATH=@APP_DIR@/src /usr/bin/python3 -m clipboard_tts --show
+Icon=accessories-text-editor
+
+[Desktop Action StopPlayback]
+Name=Stop Reading
+Exec=env PYTHONPATH=@APP_DIR@/src /usr/bin/python3 -m clipboard_tts --stop
+Icon=media-playback-stop

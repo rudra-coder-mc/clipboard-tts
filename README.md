@@ -1,101 +1,103 @@
-# 🔊 Clipboard Text-to-Speech (TTS) & Voice Reader for Linux
+# Clipboard Text-to-Speech (TTS) & Voice Reader for Linux
 
-High-quality text-to-speech reader and notepad for Linux (**Fedora / Ubuntu / Arch**; KDE Plasma 6 Wayland & X11). Speech uses the local **Kokoro-82M FP32** ONNX engine (`kokoro-v1.0.onnx`, default voice `af_heart`) running inside an isolated Python 3.12 environment, so it stays fully offline and immune to OS Python upgrades. Long clipboard readings are chunked by sentence so playback starts in ~1 second. Edge neural voices (if installed) and `espeak-ng` remain fallbacks.
+High-quality local text-to-speech reader for Linux (**Fedora / Ubuntu / Arch**; KDE Plasma 6 Wayland & X11). Speech is synthesized offline with **Kokoro-82M FP32** (`kokoro-v1.0.onnx`, default voice `af_heart`) inside an isolated Python 3.12 environment, chunked sentence-by-sentence so playback starts in ~1 second. Edge neural voices (optional) and `espeak-ng` provide automatic fallbacks.
 
-Select or copy any text anywhere (`Ctrl + C`) and simply press **`Super + S`** (or click the bottom taskbar speaker icon). The text is converted to natural human studio speech in ~1 second and played aloud with real-time HUD and pause/resume/stop controls!
-
----
-
-## ✨ Key Features
-
-- 🎙️ **High Quality Local Voice**: Kokoro-82M FP32 (`kokoro-v1.0.onnx`, 311 MB + `voices-v1.0.bin`, 27 MB) runs locally with 27 US & UK English voice presets. Long text is synthesized sentence-by-sentence so playback starts almost immediately.
-- ⌨️ **Instant Shortcut (`Super + S`)**: Press `Super + S` anywhere in any app (browser, code editor, PDF reader, Slack, Discord) to immediately read the copied text aloud.
-- 📌 **KDE Panel / System Tray Widget**: Native Freedesktop StatusNotifierItem in your bottom toolbar:
-  - **Click**: Instantly read current clipboard text (or stop playback if already speaking).
-  - **Right-Click**: Open the full Voice Reader window & settings.
-  - Dynamic status indicator (`audio-volume-high` when idle, `media-playback-start` when speaking).
-- 💊 **Floating Modern HUD**: Compact, fixed-width Dynamic Island pill at the top of your screen with animated waveform/status indicator, sentence counter (`1/28`), **⏮ Prev**, **⏸/▶ Pause/Resume**, **⏭ Next**, live **- / speed / +** stepper (also supports mouse scroll), and **⏹ Stop** buttons—no cluttered text preview and rock-solid width.
-- 🎛️ **Modern Native Wayland Dashboard (GTK 4 + Libadwaita)**:
-  - Dark obsidian glass interface matching the Dynamic Island pill.
-  - Clean borderless text editor with live word/character counter and active sentence highlighting.
-  - **Floating Playback Dock**: Pill buttons for Read Clipboard, Speak Text, Prev, Pause/Resume, Next, and Stop.
-  - **Voice, Speed & Pitch controls**: Styled voice dropdown, thin pill sliders with `-` / `+` quick steps, and instant live speed updates via `mpv` IPC.
-  - **Native Switches**: Toggle the Floating Island HUD and Smart Text Cleaner.
-  - **Recent Readings**: Rounded clickable history cards for 1-click replay.
-- ⚡ **Sub-Millisecond IPC & Direct Kernel Listener**: Dual-trigger system via direct Linux `/dev/input` evdev listener and fast UNIX domain socket IPC (`/tmp/clipboard_tts.sock`).
-- 🚀 **Autostart on Boot / Login**: Managed by one persistent systemd user service (`clipboard-tts.service`) to keep a single tray item.
-- 🔍 **KRunner (`Alt + Space`) Search Integration**: Searchable by typing `tts`, `voice`, `speak`, `read aloud`, or `clipboard`.
-- 🛡️ **Offline Fallback**: Automatically falls back to `espeak-ng` if internet is temporarily unavailable.
+Copy any text (`Ctrl + C`) and press **`Super + S`** (or click the system tray speaker icon) to hear it read aloud with a floating Dynamic Island HUD and live speed/skip controls.
 
 ---
 
-## 🚀 One-Line Installation
+## Key Features
+
+- **Offline Neural Voice**: Kokoro-82M FP32 with 27 US & UK English presets, running in an isolated Python 3.12 virtualenv.
+- **Instant Global Trigger (`Super + S`)**: Filtered kernel `/dev/input` listener (`select.poll()`) + fast newline-framed UNIX socket IPC in `$XDG_RUNTIME_DIR/clipboard-tts/daemon.sock` (`0o600`).
+- **Floating Dynamic Island HUD**: Fixed-width GTK 4 + `gtk4-layer-shell` + Cairo pill with animated state indicator, sentence counter, **Prev / Pause / Next / Stop**, and live **- / speed / +** stepper (plus scroll wheel).
+- **Native Wayland Dashboard (GTK 4 + Libadwaita)**: Clean dark editor with sentence highlighting, voice/speed/pitch controls, recent readings, and a bounded 75 MB sanitize log inspector.
+- **Smart Speech Sanitizer**: Strips Markdown, HTML, code blocks, URLs, and full file paths before speaking while keeping plain text blocks readable.
+- **System Tray Widget**: Native Freedesktop `StatusNotifierItem` with click-to-read/stop and right-click dashboard access.
+- **Single-Owner Autostart**: Managed by `clipboard-tts.service` (`systemd --user`, `graphical-session.target`).
+
+---
+
+## Installation
 
 ```bash
-cd ~/Desktop/clipboard-tts
+git clone https://github.com/rudra-coder-mc/clipboard-tts.git
+cd clipboard-tts
 ./install.sh
 ```
 
+> **Note:** `install.sh` requires [`uv`](https://docs.astral.sh/uv/getting-started/installation/) to create the isolated Python 3.12 environment for `kokoro-onnx`, plus system GTK 4 / Libadwaita / `gtk4-layer-shell` / PyGObject / PyCairo / `dbus-python` packages (installed automatically on Fedora, Ubuntu/Debian, and Arch).
+
 ---
 
-## 🛠️ How to Use
+## Usage & CLI
 
-| Action | Shortcut / Trigger |
+| Action | Shortcut / Command |
 | :--- | :--- |
-| **Read Copied Text Aloud** | Copy text (`Ctrl + C`) → Press **`Super + S`** |
-| **System Tray Widget** | Click the speaker icon in your bottom taskbar |
-| **Pause / Resume Playback** | Click **Pause / Resume** on HUD/GUI or run `tts_app.py --pause` |
-| **Previous / Next Sentence** | Click **Prev / Next** on HUD/GUI or run `tts_app.py --prev` / `--next` |
-| **Change Speed Live** | Use HUD **- / +** buttons (or scroll), GUI slider/`-0.1x`/`+0.1x`, or `tts_app.py --speed +10` / `1.5x` |
-| **Reload External Config** | Automatic on next reading/sentence, or run `tts_app.py --reload` |
-| **Inspect Last Cleaned Speech** | Click **Inspect Last Clean** in GUI or run `tts_app.py --last-log` |
-| **Log Storage / Clear Logs** | `tts_app.py --log-stats` / `tts_app.py --clear-logs` |
-| **Check Playback Status** | `tts_app.py --status` |
-| **Stop Playback** | Press **⏹ Stop** on floating HUD, tray widget, or GUI |
-| **Open App & Text Box** | **`Alt + Space`** → Type `tts` → Press Enter |
-| **Desktop Launcher** | Double-click **`Text to Voice`** on your Desktop |
-| **Command Line Trigger** | `~/Desktop/clipboard-tts/speak_clipboard.sh` |
+| **Read copied text aloud** | Copy text (`Ctrl + C`) → press **`Super + S`** |
+| **Pause / resume playback** | `PYTHONPATH=src python3 -m clipboard_tts --pause` |
+| **Previous / next sentence** | `PYTHONPATH=src python3 -m clipboard_tts --prev` / `--next` |
+| **Change speed live** | `PYTHONPATH=src python3 -m clipboard_tts --speed +10` (or `1.5x`) |
+| **Stop playback** | `PYTHONPATH=src python3 -m clipboard_tts --stop` |
+| **Reload `config.json`** | `PYTHONPATH=src python3 -m clipboard_tts --reload` |
+| **Inspect last cleaned text** | `PYTHONPATH=src python3 -m clipboard_tts --last-log` |
+| **Log storage / clear logs** | `PYTHONPATH=src python3 -m clipboard_tts --log-stats` / `--clear-logs` |
+| **Check daemon status** | `PYTHONPATH=src python3 -m clipboard_tts --status` |
+| **Open dashboard** | **`Alt + Space`** → `tts` → Enter, or `--show` |
+| **CLI trigger script** | `./speak_clipboard.sh` |
 
----
-
-## ⚙️ Service Management
-
-The app runs as a lightweight, background daemon managed by systemd:
+## Service Management
 
 ```bash
-# Check service status
 systemctl --user status clipboard-tts.service
-
-# View live service logs
 journalctl --user -u clipboard-tts.service -f
-
-# Restart the background daemon
 systemctl --user restart clipboard-tts.service
-
-# Stop or disable
-systemctl --user stop clipboard-tts.service
 ```
 
----
+## Development & Tests
 
-## 📁 Repository Structure
-
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+python3 -m compileall -q src tests
 ```
+
+## Project Structure
+
+```text
 clipboard-tts/
-├── tts_app.py            # Headless GLib daemon, Kokoro client, chunked playback, IPC & tray widget
-├── dashboard_ui.py       # Modern native Wayland GTK 4 + Libadwaita dashboard & log inspector
-├── tts_sanitizer.py      # Speech cleaner (Markdown/HTML/paths/code blocks) & bounded debug logger
-├── hud_overlay.py        # Animated fixed-width GTK4 LayerShell Dynamic Island floating HUD
-├── kokoro_worker.py      # Persistent Kokoro-82M FP32 worker (Python 3.12 venv)
-├── speak_clipboard.sh    # Fast UNIX socket IPC trigger (<2ms)
-├── setup_shortcut.sh     # Registers systemd autostart, KDE shortcut, and desktop icons
-├── install.sh            # Automated installer for system dependencies, Kokoro venv, & models
-├── requirements.txt      # Python dependency notes (kokoro-onnx, optional edge-tts)
-└── README.md             # Documentation and guide
+├── pyproject.toml
+├── LICENSE
+├── install.sh
+├── setup_shortcut.sh
+├── speak_clipboard.sh
+├── packaging/
+│   ├── desktop/            # .desktop entry templates
+│   └── systemd/            # systemd user service template
+├── src/clipboard_tts/
+│   ├── cli.py              # argparse CLI client & launcher
+│   ├── daemon.py           # GLib daemon orchestrator
+│   ├── player.py           # TTSPlayer, lookahead cache, mpv IPC & fallbacks
+│   ├── kokoro_client.py    # timeout-safe persistent worker client
+│   ├── kokoro_worker.py    # isolated Python 3.12 Kokoro-82M ONNX worker
+│   ├── sanitizer.py        # Markdown/HTML/path cleaner & bounded audit log
+│   ├── chunking.py         # sentence-aware chunk splitting
+│   ├── voices.py           # single source of truth for voices & rate math
+│   ├── config.py           # XDG paths, 0o600 atomic JSON config & history
+│   ├── clipboard.py        # wl-paste / xclip reader
+│   ├── ipc.py              # framed UNIX socket server/client (0o600)
+│   ├── subprocess_bridge.py# unified JSON-lines helper process manager
+│   ├── evdev_listener.py   # filtered *kbd* Super+S listener (select.poll)
+│   ├── tray.py             # StatusNotifierItem D-Bus integration
+│   ├── logging_setup.py    # rotating diagnostic logger & exception hooks
+│   ├── assets/icons/       # custom tray/app SVG icons
+│   └── ui/
+│       ├── hud_common.py   # shared easing, Cairo, font & stdin JSON helpers
+│       ├── hud.py          # GTK4 LayerShell Dynamic Island overlay
+│       ├── dashboard.py    # GTK4 + Libadwaita dashboard & log inspector
+│       └── style.css       # extracted GTK stylesheet
+└── tests/                  # stdlib unittest suite (also pytest-compatible)
 ```
 
----
+## License
 
-## 📄 License
-
-MIT License. Designed for seamless productivity and voice workflows on Linux.
+MIT License — see [LICENSE](LICENSE).

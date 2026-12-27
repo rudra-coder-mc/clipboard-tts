@@ -3,8 +3,8 @@
 Persistent Kokoro-82M ONNX synthesis worker.
 
 Runs inside the isolated Python 3.12 virtualenv (~/.local/share/clipboard-tts/kokoro-venv)
-so system Python upgrades never break TTS synthesis. Communicates with tts_app.py
-using line-delimited JSON on stdin/stdout.
+so system Python upgrades never break TTS synthesis. Communicates using line-delimited
+JSON on stdin/stdout. Intentionally imports no package modules so it stays self-contained.
 """
 
 import json
@@ -12,6 +12,7 @@ import os
 import sys
 import time
 import wave
+
 import numpy as np
 
 MODEL_DIR = os.environ.get(
@@ -52,8 +53,7 @@ def main():
         emit({"event": "error", "error": f"Missing voices file: {VOICES_PATH}"})
         sys.exit(1)
 
-    # Redirect any stray prints from libraries to stderr so stdout stays pure JSON
-    import builtins
+    # Redirect any stray prints from libraries to stderr so stdout stays pure JSON.
     real_stdout = sys.stdout
     sys.stdout = sys.stderr
 
@@ -95,8 +95,7 @@ def main():
             voice = req.get("voice") or "af_heart"
             if voice not in voices:
                 voice = "af_heart" if "af_heart" in voices else voices[0]
-            speed = float(req.get("speed", 1.0))
-            speed = max(0.5, min(2.0, speed))
+            speed = max(0.5, min(2.0, float(req.get("speed", 1.0))))
             lang = req.get("lang") or voice_to_lang(voice)
             out_path = req["out"]
 
@@ -106,9 +105,7 @@ def main():
             t1 = time.time()
             sys.stdout = sys.stderr
             try:
-                samples, sample_rate = kokoro.create(
-                    text, voice=voice, speed=speed, lang=lang
-                )
+                samples, sample_rate = kokoro.create(text, voice=voice, speed=speed, lang=lang)
             finally:
                 sys.stdout = real_stdout
 

@@ -1,4 +1,7 @@
-# Kokoro-82M runs inside ~/.local/share/clipboard-tts/kokoro-venv (Python 3.12):
+# System Python dependencies are installed via OS packages (see install.sh):
+#   PyGObject (GTK 4 + Libadwaita + gtk4-layer-shell), PyCairo, dbus-python
+#
+# Isolated Kokoro-82M worker (~/.local/share/clipboard-tts/kokoro-venv, Python 3.12):
 kokoro-onnx>=0.6.1
 # Optional cloud fallback (system Python):
-edge-tts>=7.2.0
+# edge-tts>=7.2.0

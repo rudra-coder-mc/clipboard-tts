@@ -16,7 +16,6 @@ import time
 import uuid
 from urllib.parse import urlparse
 
-
 LOG_DIR = os.path.expanduser("~/.local/share/clipboard-tts/sanitize_logs")
 LAST_READING_FILE = "last_reading.json"
 DEFAULT_LOG_MAX_MB = 75

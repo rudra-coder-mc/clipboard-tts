@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Text-to-Speech & Voice Reader (AI TTS)
+Exec=env PYTHONPATH=@APP_DIR@/src /usr/bin/python3 -m clipboard_tts --show
+Icon=clipboard-tts
+StartupWMClass=io.github.clipboardtts
+Terminal=false
+NoDisplay=true
