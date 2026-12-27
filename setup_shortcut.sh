@@ -74,12 +74,12 @@ RestartSec=3
 Environment=PYTHONUNBUFFERED=1
 
 [Install]
-WantedBy=graphical-session.target default.target
+WantedBy=graphical-session.target
 EOF
 
 if command -v systemctl &>/dev/null; then
     systemctl --user daemon-reload || true
-    systemctl --user enable clipboard-tts.service || true
+    systemctl --user reenable clipboard-tts.service || true
     systemctl --user restart clipboard-tts.service || true
 fi
 
@@ -90,7 +90,7 @@ chmod +x "$DESKTOP_ICON"
 gio set "$DESKTOP_ICON" metadata::trusted true 2>/dev/null || true
 
 echo "✅ Clipboard Text-to-Speech successfully configured and started:"
-echo "   • Autostart on boot/login enabled via systemd and ~/.config/autostart"
+echo "   • Autostart on login enabled via systemd (graphical-session.target)"
 echo "   • KDE Global Shortcut configured for Super + S (Meta+S)"
 echo "   • Searchable in KRunner (Alt+Space) with keywords 'tts', 'voice', 'read aloud', etc."
 echo "   • Bottom toolbar / system tray widget active"

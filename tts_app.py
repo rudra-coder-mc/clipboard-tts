@@ -31,7 +31,14 @@ import glob
 import select
 import struct
 import base64
+import logging
 from gi.repository import GLib
+
+from diag_log import install_exception_hooks, log_startup, setup_logger, start_stderr_pump
+
+LOG = logging.getLogger("clipboard-tts")
+DIAG_LOG_DIR = os.path.expanduser("~/.local/share/clipboard-tts/logs")
+DIAG_LOG_NAME = "tts.log"
 
 
 def _idle(fn, *args):
@@ -174,7 +181,7 @@ class KokoroClient:
             for line in proc.stderr:
                 line = line.strip()
                 if line:
-                    print(f"[Kokoro Worker] {line}", flush=True)
+                    LOG.warning("[Kokoro Worker stderr] %s", line)
         except Exception:
             pass
 
@@ -392,31 +399,25 @@ def save_history(history, limit=50):
 def get_clipboard_text():
     """Retrieve copied text using wl-paste (Wayland) or xclip (X11)."""
     # 1. Wayland wl-paste
-    try:
-        res = subprocess.run(
-            ["wl-paste", "--no-newline"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=1.5,
-            text=True
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip()
-    except Exception:
-        pass
-
-    try:
-        res = subprocess.run(
-            ["wl-paste", "-t", "text/plain"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=1.5,
-            text=True
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip()
-    except Exception:
-        pass
+    for cmd in (["wl-paste", "--no-newline"], ["wl-paste", "-t", "text/plain"]):
+        try:
+            res = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=1.5,
+                text=True
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip()
+            if res.returncode != 0:
+                err = (res.stderr or "").strip()
+                if err and "nothing is copied" not in err.lower() and "no selection" not in err.lower():
+                    LOG.warning("Clipboard read failed (%s rc=%s): %s", " ".join(cmd), res.returncode, err)
+        except FileNotFoundError:
+            break
+        except Exception as exc:
+            LOG.warning("Clipboard read error (%s): %s", " ".join(cmd), exc)
 
     # 2. X11 xclip
     try:
@@ -429,8 +430,14 @@ def get_clipboard_text():
         )
         if res.returncode == 0 and res.stdout.strip():
             return res.stdout.strip()
-    except Exception:
+        if res.returncode != 0:
+            err = (res.stderr or "").strip()
+            if err and "not available" not in err.lower() and "nothing" not in err.lower():
+                LOG.warning("Clipboard read failed (xclip rc=%s): %s", res.returncode, err)
+    except FileNotFoundError:
         pass
+    except Exception as exc:
+        LOG.warning("Clipboard read error (xclip): %s", exc)
 
     return ""
 
@@ -805,7 +812,8 @@ class TTSPlayer:
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
             )
             with self.lock:
                 if self._run_id != run_id or cancel_event.is_set() or skip_event.is_set():
@@ -815,8 +823,11 @@ class TTSPlayer:
                     return False
                 self.current_process = proc
 
-            proc.wait()
-            return not cancel_event.is_set() and not skip_event.is_set()
+            _, stderr_out = proc.communicate()
+            aborted = cancel_event.is_set() or skip_event.is_set()
+            if proc.returncode not in (0, None) and not aborted:
+                LOG.warning("mpv exited abnormally (rc=%s): %s", proc.returncode, (stderr_out or "").strip() or "no stderr")
+            return not aborted
         finally:
             with self.lock:
                 if self._active_mpv_ipc == ipc_path:
@@ -1199,6 +1210,8 @@ class FloatingHud:
         self._lock = threading.Lock()
         self._script = os.path.join(APP_DIR, "hud_overlay.py")
         self._closed = False
+        self._last_fail_time = 0.0
+        self._respawn_backoff = 3.0
         self._ensure_proc()
         atexit.register(self.shutdown)
 
@@ -1208,20 +1221,25 @@ class FloatingHud:
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
                 return self._proc
+            if self._last_fail_time and (time.monotonic() - self._last_fail_time) < self._respawn_backoff:
+                return None
             try:
                 proc = subprocess.Popen(
                     [sys.executable, self._script],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
                     text=True,
                     bufsize=1,
                 )
                 self._proc = proc
-                threading.Thread(target=self._read_events, args=(proc,), daemon=True).start()
+                LOG.info("[TTS HUD] Launched hud_overlay.py (pid=%d)", proc.pid)
+                start_stderr_pump(LOG, proc, "TTS HUD")
+                threading.Thread(target=self._read_events, args=(proc,), name="tts-hud-events", daemon=True).start()
                 return proc
             except Exception as exc:
-                print(f"[TTS HUD] Failed to launch GTK4 overlay: {exc}", flush=True)
+                self._last_fail_time = time.monotonic()
+                LOG.exception("[TTS HUD] Failed to launch GTK4 overlay: %s", exc)
                 self._proc = None
                 return None
 
@@ -1236,7 +1254,10 @@ class FloatingHud:
                 except Exception:
                     continue
                 ev = msg.get("event")
-                if ev == "stop" and self.on_stop:
+                if ev == "ready":
+                    self._last_fail_time = 0.0
+                    LOG.info("[TTS HUD] Overlay ready (pid=%d)", proc.pid)
+                elif ev == "stop" and self.on_stop:
                     _idle(self.on_stop)
                 elif ev == "click" and self.on_click:
                     _idle(self.on_click)
@@ -1250,8 +1271,16 @@ class FloatingHud:
                     delta = int(msg.get("delta", 0))
                     if delta:
                         _idle(self.on_speed_delta, delta)
-        except Exception:
-            pass
+        except Exception as exc:
+            LOG.warning("[TTS HUD] Event reader error: %s", exc)
+        rc = proc.wait()
+        with self._lock:
+            if self._proc is proc:
+                self._proc = None
+            if not self._closed:
+                if rc != 0:
+                    self._last_fail_time = time.monotonic()
+                LOG.warning("[TTS HUD] Overlay exited unexpectedly (pid=%d, rc=%s)", proc.pid, rc)
 
     def _send(self, payload):
         proc = self._ensure_proc()
@@ -1324,6 +1353,8 @@ class DashboardBridge:
         self._closed = False
         self._ready = False
         self._pending_show = False
+        self._last_fail_time = 0.0
+        self._respawn_backoff = 3.0
         atexit.register(self.shutdown)
 
     def _is_running(self):
@@ -1337,6 +1368,8 @@ class DashboardBridge:
                 return self._proc
             if not for_show:
                 return None
+            if self._last_fail_time and (time.monotonic() - self._last_fail_time) < self._respawn_backoff:
+                return None
             self._ready = False
             self._pending_show = True
             try:
@@ -1344,15 +1377,18 @@ class DashboardBridge:
                     [sys.executable, self._script],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
                     text=True,
                     bufsize=1,
                 )
                 self._proc = proc
-                threading.Thread(target=self._read_events, args=(proc,), daemon=True).start()
+                LOG.info("[TTS UI] Launched dashboard_ui.py (pid=%d)", proc.pid)
+                start_stderr_pump(LOG, proc, "TTS UI")
+                threading.Thread(target=self._read_events, args=(proc,), name="tts-ui-events", daemon=True).start()
                 return proc
             except Exception as exc:
-                print(f"[TTS UI] Failed to launch GTK4 dashboard: {exc}", flush=True)
+                self._last_fail_time = time.monotonic()
+                LOG.exception("[TTS UI] Failed to launch GTK4 dashboard: %s", exc)
                 self._proc = None
                 return None
 
@@ -1370,14 +1406,21 @@ class DashboardBridge:
                 if ev == "ready":
                     with self._lock:
                         self._ready = True
+                        self._last_fail_time = 0.0
+                    LOG.info("[TTS UI] Dashboard ready (pid=%d)", proc.pid)
                 if self.on_event:
                     _idle(self.on_event, msg)
-        except Exception:
-            pass
+        except Exception as exc:
+            LOG.warning("[TTS UI] Event reader error: %s", exc)
+        rc = proc.wait()
         with self._lock:
             if self._proc is proc:
                 self._proc = None
                 self._ready = False
+            if not self._closed:
+                if rc != 0:
+                    self._last_fail_time = time.monotonic()
+                LOG.warning("[TTS UI] Dashboard exited unexpectedly (pid=%d, rc=%s)", proc.pid, rc)
 
     def send(self, payload, ensure_running=False):
         proc = self._ensure_proc(for_show=ensure_running)
@@ -1685,7 +1728,7 @@ class TTSAppDaemon:
                 pass
 
     def _start_tray_icon(self):
-        """Register Freedesktop StatusNotifierItem on the shared GLib main loop."""
+        """Register Freedesktop StatusNotifierItem on the shared GLib main loop with bounded retry."""
         try:
             dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
             bus = dbus.SessionBus()
@@ -1696,13 +1739,40 @@ class TTSAppDaemon:
             self.tray_bus = bus
             self.tray_bus_name = bus_name
             self.tray_sni = sni
-
-            watcher = bus.get_object("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher")
-            watcher_iface = dbus.Interface(watcher, "org.kde.StatusNotifierWatcher")
-            watcher_iface.RegisterStatusNotifierItem(service_name)
-            print(f"[TTS Tray] Registered {service_name} with KDE StatusNotifierWatcher", flush=True)
         except Exception as e:
-            print(f"[TTS Tray] Registration error: {e}", flush=True)
+            LOG.error("[TTS Tray] D-Bus setup error: %s", e)
+            return
+
+        state = {"attempt": 0}
+        max_attempts = 6
+
+        def _try_register():
+            if self._shutting_down:
+                return False
+            state["attempt"] += 1
+            attempt = state["attempt"]
+            try:
+                watcher = bus.get_object("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher")
+                watcher_iface = dbus.Interface(watcher, "org.kde.StatusNotifierWatcher")
+                watcher_iface.RegisterStatusNotifierItem(service_name)
+                LOG.info("[TTS Tray] Registered %s with KDE StatusNotifierWatcher", service_name)
+                return False
+            except Exception as e:
+                if attempt < max_attempts:
+                    delay = min(2 * attempt, 10)
+                    LOG.warning(
+                        "[TTS Tray] Registration attempt %d/%d failed (%s); retrying in %ds",
+                        attempt,
+                        max_attempts,
+                        e,
+                        delay,
+                    )
+                    GLib.timeout_add_seconds(delay, _try_register)
+                else:
+                    LOG.error("[TTS Tray] Registration failed after %d attempts: %s", max_attempts, e)
+                return False
+
+        _try_register()
 
     def on_tray_click(self):
         """Action when user clicks the bottom panel widget."""
@@ -1877,9 +1947,9 @@ class TTSAppDaemon:
                         conn.sendall(b"OK\n")
                     conn.close()
             except Exception as e:
-                print(f"Socket server error: {e}", flush=True)
+                LOG.error("[TTS Socket] Server error: %s", e)
 
-        threading.Thread(target=server_loop, daemon=True).start()
+        threading.Thread(target=server_loop, name="tts-ipc", daemon=True).start()
 
     def _start_evdev_listener(self):
         """Direct kernel evdev listener for exact Super + S shortcut (ignores Shift/Ctrl/Alt chords like Super+Shift+S)."""
@@ -1905,18 +1975,24 @@ class TTSAppDaemon:
 
         def listener_loop():
             last_trigger = 0.0
+            last_no_fd_log = 0.0
 
             while True:
                 devices = glob.glob('/dev/input/event*')
                 fds = {}
+                open_errors = []
                 for d in devices:
                     try:
                         fd = os.open(d, os.O_RDONLY | os.O_NONBLOCK)
                         fds[fd] = d
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        open_errors.append(f"{d}: {exc}")
 
                 if not fds:
+                    now = time.monotonic()
+                    if now - last_no_fd_log > 60.0:
+                        LOG.warning("[evdev] Unable to open any /dev/input/event* device (found %d): %s", len(devices), "; ".join(open_errors[:5]))
+                        last_no_fd_log = now
                     time.sleep(2.0)
                     continue
 
@@ -2066,6 +2142,12 @@ def main():
             sys.exit(0)
 
     start_minimized = "--daemon" in args
+
+    logger, log_path = setup_logger("clipboard-tts", DIAG_LOG_DIR, DIAG_LOG_NAME)
+    install_exception_hooks(logger)
+    log_startup(logger, "Clipboard TTS Daemon", log_path=log_path)
+    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        logger.warning("DISPLAY and WAYLAND_DISPLAY are both unset at daemon startup; GUI overlays, tray icon, and clipboard reading will be unavailable until started inside a graphical session.")
 
     loop = GLib.MainLoop()
     app = TTSAppDaemon(loop, start_minimized=start_minimized)

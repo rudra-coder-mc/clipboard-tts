@@ -12,6 +12,7 @@ Communicates with tts_app.py using line-delimited JSON on stdin/stdout.
 import json
 import sys
 import threading
+import traceback
 
 import gi
 
@@ -1403,10 +1404,22 @@ def _start_stdin_reader(dash, app):
 def main():
     demo = "--demo" in sys.argv
     app = Adw.Application(application_id=None)
+    failed = [False]
 
     def on_activate(adw_app):
+        if Gdk.Display.get_default() is None:
+            print("[TTS UI] No graphical display available (DISPLAY/WAYLAND_DISPLAY unset).", file=sys.stderr, flush=True)
+            failed[0] = True
+            adw_app.quit()
+            return
+        try:
+            dash = TTSDashboard(adw_app)
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+            failed[0] = True
+            adw_app.quit()
+            return
         adw_app.hold()
-        dash = TTSDashboard(adw_app)
         if demo:
             dash.apply_init({
                 "voices": [
@@ -1447,6 +1460,8 @@ def main():
 
     app.connect("activate", on_activate)
     app.run([])
+    if failed[0]:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
