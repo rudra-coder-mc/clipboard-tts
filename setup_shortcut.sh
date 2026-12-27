@@ -3,12 +3,20 @@ set -e
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APPS_DIR="$HOME/.local/share/applications"
+ICONS_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
 AUTOSTART_DIR="$HOME/.config/autostart"
 SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
 
 mkdir -p "$APPS_DIR"
+mkdir -p "$ICONS_DIR"
 mkdir -p "$AUTOSTART_DIR"
 mkdir -p "$SYSTEMD_USER_DIR"
+
+# Install custom app/tray icons
+if [ -d "$APP_DIR/icons" ]; then
+    cp -f "$APP_DIR/icons/"*.svg "$ICONS_DIR/"
+    command -v gtk-update-icon-cache &>/dev/null && gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" &>/dev/null || true
+fi
 
 # 1. Desktop Entry for Application Launcher & KRunner (Alt+Space search)
 DESKTOP_ENTRY="$APPS_DIR/clipboard-tts.desktop"
@@ -20,7 +28,8 @@ Name=Text-to-Speech & Voice Reader (AI TTS)
 GenericName=Text to Voice Reader
 Comment=High-quality neural text-to-speech reader for copied clipboard text and notes
 Exec=/usr/bin/python3 $APP_DIR/tts_app.py
-Icon=audio-volume-high
+Icon=clipboard-tts
+StartupWMClass=io.github.clipboardtts
 Terminal=false
 Categories=Utility;Audio;Office;Accessibility;
 Keywords=tts;text to speech;voice;speech;read aloud;speak;clipboard;audio;reader;notes;
@@ -44,6 +53,19 @@ Icon=media-playback-stop
 EOF
 
 chmod +x "$DESKTOP_ENTRY"
+
+# Alias desktop file matching the Wayland app_id so KDE Plasma's taskbar resolves the custom icon
+APPID_ENTRY="$APPS_DIR/io.github.clipboardtts.desktop"
+cat <<EOF > "$APPID_ENTRY"
+[Desktop Entry]
+Type=Application
+Name=Text-to-Speech & Voice Reader (AI TTS)
+Exec=/usr/bin/python3 $APP_DIR/tts_app.py --show
+Icon=clipboard-tts
+StartupWMClass=io.github.clipboardtts
+Terminal=false
+NoDisplay=true
+EOF
 
 # 2. Register Global Shortcut in KDE Plasma 6 (Super + S = Meta+S)
 if command -v kwriteconfig6 &>/dev/null; then

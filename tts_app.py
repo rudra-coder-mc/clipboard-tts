@@ -1161,10 +1161,11 @@ class TTSSystemTraySNI(dbus.service.Object):
     @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="s", out_signature="a{sv}")
     def GetAll(self, iface):
         is_active = self.app.player.is_active()
-        icon = "media-playback-start" if is_active else "audio-volume-high"
+        icon = "clipboard-tts-active" if is_active else "clipboard-tts"
         status = "NeedsAttention" if is_active else "Active"
         tip_title = "Text-to-Speech (Super + S)"
         tip_text = "🔊 Speaking text... (Click to stop)" if is_active else "🔊 Click to speak copied text (Super+S)\nRight-click to open reader"
+        icon_theme_path = os.path.join(APP_DIR, "icons")
 
         return {
             "Category": "ApplicationStatus",
@@ -1173,9 +1174,9 @@ class TTSSystemTraySNI(dbus.service.Object):
             "Status": status,
             "IconName": icon,
             "OverlayIconName": "",
-            "AttentionIconName": "media-playback-start",
+            "AttentionIconName": "clipboard-tts-active",
             "AttentionMovieName": "",
-            "IconThemePath": "",
+            "IconThemePath": icon_theme_path if os.path.isdir(icon_theme_path) else "",
             "ItemIsMenu": False,
             "ToolTip": dbus.Struct(
                 (icon, dbus.Array([], signature="(iiay)"), tip_title, tip_text),

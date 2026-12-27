@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="ttsActBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="ttsActShine" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.3"/>
+      <stop offset="48%" stop-color="#ffffff" stop-opacity="0.0"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#ttsActBg)"/>
+  <rect x="4.75" y="4.75" width="54.5" height="54.5" rx="15.25" fill="none" stroke="#d1fae5" stroke-opacity="0.6" stroke-width="1.8"/>
+  <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#ttsActShine)"/>
+  <!-- Speaker body -->
+  <path d="M14 25 H22 L33 16 V48 L22 39 H14 C12.3 39 11 37.7 11 36 V28 C11 26.3 12.3 25 14 25 Z" fill="#ffffff"/>
+  <!-- Active sound waves -->
+  <path d="M39.5 24 C43.5 27.4 43.5 36.6 39.5 40" fill="none" stroke="#ffffff" stroke-width="4.2" stroke-linecap="round"/>
+  <path d="M46 18 C52.8 24.2 52.8 39.8 46 46" fill="none" stroke="#ffffff" stroke-width="4.2" stroke-linecap="round"/>
+  <!-- Active speaking indicator dot -->
+  <circle cx="50" cy="14" r="6.5" fill="#ffffff"/>
+  <circle cx="50" cy="14" r="4" fill="#10b981"/>
+</svg>

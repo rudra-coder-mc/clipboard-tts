@@ -18,7 +18,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, GLib, Gtk, Pango
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 
 APP_CSS = """
@@ -623,6 +623,7 @@ class TTSDashboard:
 
         self.win = Adw.ApplicationWindow(application=app)
         self.win.set_title("Voice Reader")
+        self.win.set_icon_name("clipboard-tts")
         self.win.set_default_size(980, 680)
         self.win.set_size_request(760, 520)
         self.win.connect("close-request", self._on_close_request)
@@ -1403,7 +1404,12 @@ def _start_stdin_reader(dash, app):
 
 def main():
     demo = "--demo" in sys.argv
-    app = Adw.Application(application_id=None)
+    GLib.set_prgname("io.github.clipboardtts")
+    GLib.set_application_name("Voice Reader")
+    app = Adw.Application(
+        application_id="io.github.clipboardtts",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
     failed = [False]
 
     def on_activate(adw_app):
